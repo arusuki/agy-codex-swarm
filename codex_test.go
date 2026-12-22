@@ -61,6 +61,11 @@ func TestHelperCodexAppServer(t *testing.T) {
 			send(obj{"id": id, "result": obj{}})
 		case "turn/interrupt":
 			send(obj{"id": id, "result": obj{}})
+			if activeTurn != "" {
+				send(obj{"method": "turn/completed", "params": obj{
+					"threadId": threadID, "turn": obj{"id": activeTurn, "status": "interrupted"},
+				}})
+			}
 		case "turn/steer":
 			sawSteer = true
 			send(obj{"id": id, "result": obj{"turnId": activeTurn}})
@@ -85,6 +90,13 @@ func TestHelperCodexAppServer(t *testing.T) {
 			send(obj{"id": id, "result": obj{"turn": obj{"id": activeTurn}}})
 
 			switch mode {
+			case "stall_stdin":
+				send(obj{"id": "blocked", "method": "item/tool/call", "params": obj{
+					"threadId": threadID, "turnId": activeTurn,
+					"tool": "read_board", "arguments": obj{"since": 0},
+				}})
+				time.Sleep(12 * time.Second)
+				os.Exit(1)
 			case "wait_resume":
 				// Call read_board -> post_message -> swarm_wait -> read_board -> complete
 				send(obj{"id": "tc_1", "method": "item/tool/call", "params": obj{

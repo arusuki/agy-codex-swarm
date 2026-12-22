@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+const bridgeVersion = "0.3.1"
+
 // CodexModelInfo describes one model reported by `codex app-server` model/list.
 type CodexModelInfo struct {
 	ID          string   `json:"id"`
@@ -120,7 +122,7 @@ func QueryCodexModels(ctx context.Context, codexBin string) ([]CodexModelInfo, e
 	enc := json.NewEncoder(stdin)
 	if err := enc.Encode(obj{
 		"id": 1, "method": "initialize",
-		"params": obj{"clientInfo": obj{"name": "agy_codex_swarm", "version": "0.3.0"}, "capabilities": obj{"experimentalApi": true}},
+		"params": obj{"clientInfo": obj{"name": "agy_codex_swarm", "version": bridgeVersion}, "capabilities": obj{"experimentalApi": true}},
 	}); err != nil {
 		return nil, err
 	}
@@ -291,6 +293,7 @@ const (
 )
 
 type turnPause struct {
+	turnID string // empty for process-wide events
 	kind   pauseKind
 	reason string
 	err    error
@@ -360,7 +363,7 @@ type codexClient struct {
 	cursor         int64
 	readSeqs       map[int64]bool
 	switchPending  bool
-	interrupting   bool
+	interrupting   string
 	steeredSeq     int64
 	steeredPending int
 	outbox         []string
@@ -567,7 +570,7 @@ func (c *codexClient) connect(parent context.Context) error {
 	defer context.AfterFunc(c.ctx, cancel)()
 
 	if _, err := c.rpc(ctx, "initialize", obj{
-		"clientInfo":   obj{"name": "agy_codex_swarm", "title": "Antigravity Codex Swarm", "version": "0.3.0"},
+		"clientInfo":   obj{"name": "agy_codex_swarm", "title": "Antigravity Codex Swarm", "version": bridgeVersion},
 		"capabilities": obj{"experimentalApi": true},
 	}); err != nil {
 		return err
@@ -775,12 +778,13 @@ func (c *codexClient) handleNotification(method string, p obj) {
 		tid, _ := turn["id"].(string)
 		status, _ := turn["status"].(string)
 		c.mu.Lock()
-		match := p["threadId"] == c.threadID && (c.turnID == "" || tid == c.turnID)
-		intendedInterrupt := c.interrupting && status == "interrupted"
+		// A short turn may complete before the turn/start reply is consumed.
+		match := p["threadId"] == c.threadID && tid != "" && tid != c.lastCompleted && (c.turnID == "" || tid == c.turnID)
+		intendedInterrupt := c.interrupting == tid && status == "interrupted"
 		if match {
 			c.lastCompleted = tid
 			c.turnID = ""
-			c.interrupting = false
+			c.interrupting = ""
 		}
 		c.mu.Unlock()
 		if !match {
@@ -789,9 +793,9 @@ func (c *codexClient) handleNotification(method string, p obj) {
 		c.note("codex_turn_completed", "turn", tid, "status", status)
 		if status == "completed" || intendedInterrupt {
 			c.setActivity("idle")
-			c.signalPause(turnPause{kind: pauseTurnDone})
+			c.signalPause(turnPause{turnID: tid, kind: pauseTurnDone})
 		} else {
-			c.signalPause(turnPause{kind: pauseStopped, reason: "Codex turn failed or was interrupted"})
+			c.signalPause(turnPause{turnID: tid, kind: pauseStopped, reason: "Codex turn failed or was interrupted"})
 		}
 
 	case "serverRequest/resolved":
@@ -830,6 +834,23 @@ func (c *codexClient) signalPause(ev turnPause) {
 	select {
 	case c.pauseCh <- ev:
 	default:
+	}
+}
+
+// A notification may be queued after a cancelled hook has unwound.
+// Only the owning turn can consume it.
+func (c *codexClient) awaitPause(ctx context.Context, turnID string) (turnPause, error) {
+	for {
+		select {
+		case ev := <-c.pauseCh:
+			if ev.turnID == "" || ev.turnID == turnID {
+				return ev, nil
+			}
+		case <-ctx.Done():
+			return turnPause{}, ctx.Err()
+		case <-c.done:
+			return turnPause{kind: pauseStopped, err: c.closedError("turn")}, nil
+		}
 	}
 }
 
@@ -897,7 +918,9 @@ func (c *codexClient) deliverRead(ctx context.Context, val obj, reply func(obj, 
 
 func (c *codexClient) prepareTool(ctx context.Context, p obj) (obj, error) {
 	c.mu.Lock()
-	validThread := p["threadId"] == c.threadID && (c.turnID == "" || p["turnId"] == c.turnID)
+	turnID, _ := p["turnId"].(string)
+	validThread := p["threadId"] == c.threadID && (c.turnID == "" || turnID == c.turnID) &&
+		(turnID == "" || turnID != c.lastCompleted)
 	if !validThread {
 		c.mu.Unlock()
 		return nil, errors.New("tool call belongs to another thread or turn")
@@ -1000,6 +1023,10 @@ func (c *codexClient) prepareTool(ctx context.Context, p obj) (obj, error) {
 		}
 		resumeCh := make(chan int64, 1)
 		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
 		if c.waitResume != nil {
 			c.mu.Unlock()
 			return nil, errors.New("another swarm_wait is already pending")
@@ -1007,7 +1034,7 @@ func (c *codexClient) prepareTool(ctx context.Context, p obj) (obj, error) {
 		c.waitResume = resumeCh
 		c.mu.Unlock()
 		c.setActivity("waiting")
-		c.signalPause(turnPause{kind: pauseSwarmWait})
+		c.signalPause(turnPause{turnID: turnID, kind: pauseSwarmWait})
 
 		select {
 		case head := <-resumeCh:
@@ -1094,6 +1121,7 @@ drained:
 	curCursor := c.cursor
 	turns := c.turns
 	tid := c.threadID
+	turnID := c.turnID
 	turnModel := c.model
 	turnEffort := c.effort
 	resetEffort := c.resetEffort
@@ -1102,7 +1130,7 @@ drained:
 	if switchWait {
 		// A dynamic tool reply resumes the OLD turn with its original model.
 		// Interrupt it, wait for completion and start on the same thread.
-		if err := c.interruptWait(ctx); err != nil {
+		if err := c.interruptTurn(ctx); err != nil {
 			c.Stop("Codex model switch could not interrupt the previous turn")
 			return nil, c.Cursor(), "Model switch interrupted", fmt.Sprintf("@coordinator [codex:%s] model switch failed while waiting.", c.name)
 		}
@@ -1152,7 +1180,7 @@ drained:
 			return nil, c.Cursor(), "Codex turn/start failed", fmt.Sprintf("@coordinator [codex:%s] turn/start failed.", c.name)
 		}
 		turnObj, _ := res["turn"].(obj)
-		turnID, _ := turnObj["id"].(string)
+		turnID, _ = turnObj["id"].(string)
 		if turnID == "" {
 			c.Stop("missing Codex turn ID")
 			return nil, c.Cursor(), "Missing Codex turn ID", fmt.Sprintf("@coordinator [codex:%s] stopped: missing turn ID", c.name)
@@ -1168,12 +1196,14 @@ drained:
 		c.note("codex_turn_start", "turn", turnID, "count", turns+1, "model", turnModel, "effort", turnEffort)
 	}
 
-	var ev turnPause
-	select {
-	case <-ctx.Done():
-		c.interruptActiveTurn()
+	ev, err := c.awaitPause(ctx, turnID)
+	if err != nil {
+		// Keep runMu until the server has retired this turn. The hook
+		// context has ended, but the worker can still be reused.
+		if err := c.interruptTurn(c.ctx); err != nil {
+			c.Stop("Codex turn cancellation could not be confirmed")
+		}
 		ev = turnPause{kind: pauseTurnDone}
-	case ev = <-c.pauseCh:
 	}
 
 	c.mu.Lock()
@@ -1255,31 +1285,44 @@ func (c *codexClient) Steer(seq int64, fromAgent, text string) bool {
 	return true
 }
 
-func (c *codexClient) interruptWait(parent context.Context) error {
+func (c *codexClient) interruptTurn(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	c.mu.Lock()
 	tid, turnID := c.threadID, c.turnID
-	c.interrupting = true
+	c.interrupting = turnID
+	c.waitResume = nil
 	c.mu.Unlock()
+	c.cancelAllInFlight()
+	if turnID == "" {
+		return nil
+	}
+	// The interrupt itself may be queued behind a blocked pipe write.
+	stop := context.AfterFunc(ctx, func() { c.Stop("Codex interrupt timed out") })
+	defer stop()
 	if _, err := c.rpc(ctx, "turn/interrupt", obj{"threadId": tid, "turnId": turnID}); err != nil {
 		return err
 	}
-	select {
-	case ev := <-c.pauseCh:
+	for {
+		ev, err := c.awaitPause(ctx, turnID)
+		if err != nil {
+			return err
+		}
+		if ev.kind == pauseSwarmWait {
+			continue
+		}
 		if ev.kind != pauseTurnDone {
 			return errors.New("unexpected interrupt result")
 		}
 		c.cancelAllInFlight()
+		c.mu.Lock()
+		c.waitResume = nil
+		c.mu.Unlock()
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.done:
-		return c.closedError("interrupt")
 	}
 }
 
-func (c *codexClient) interruptActiveTurn() {
+func (c *codexClient) closeInput() {
 	c.mu.Lock()
 	tid := c.threadID
 	turnID := c.turnID
@@ -1287,12 +1330,21 @@ func (c *codexClient) interruptActiveTurn() {
 	if tid != "" && turnID != "" {
 		_ = c.send(obj{"id": "interrupt", "method": "turn/interrupt", "params": obj{"threadId": tid, "turnId": turnID}})
 	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+		c.stdin = nil
+	}
 }
 
 func (c *codexClient) Stop(reason string) {
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
+		// A concurrent shutdown (for example, the interrupt watchdog)
+		// owns the kill timer. Do not exit the daemon before it reaps us.
+		<-c.done
 		return
 	}
 	c.stopped = true
@@ -1306,16 +1358,13 @@ func (c *codexClient) Stop(reason string) {
 	}
 	c.mu.Unlock()
 
-	c.interruptActiveTurn()
 	c.cancel()
 	c.cancelAllInFlight()
-	c.writeMu.Lock()
-	if c.stdin != nil {
-		_ = c.stdin.Close()
-		c.stdin = nil
-	}
-	c.writeMu.Unlock()
 	if cmd != nil {
+		// A subprocess that no longer reads stdin can block both a
+		// pending reply and the graceful interrupt. Always start the
+		// process-group shutdown timer independently of the writer.
+		go c.closeInput()
 		select {
 		case <-c.done:
 		case <-time.After(1500 * time.Millisecond):
