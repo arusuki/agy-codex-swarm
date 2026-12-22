@@ -118,7 +118,10 @@ func TestInstallAutoSelectsValidatesAndRefusesSilentDegrade(t *testing.T) {
 	if err := runInstall([]string{"--agy", fakeAgy, "--codex", fakeCodex}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := loadInstalledConfig(home)
+	cfg, err := loadInstalledConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.RelayModel != "gemini-helium-low" {
 		t.Fatalf("auto-selected relay_model = %q, want gemini-helium-low", cfg.RelayModel)
 	}

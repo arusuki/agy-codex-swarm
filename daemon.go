@@ -64,31 +64,48 @@ func ensurePrivateDir(path string) error {
 	return os.Chmod(path, 0700)
 }
 
-func loadInstalledConfig(home string) installedConfig {
+func loadInstalledConfig(home string) (installedConfig, error) {
 	var cfg installedConfig
 	raw, err := os.ReadFile(filepath.Join(home, configFileRel))
-	if err == nil {
-		_ = json.Unmarshal(raw, &cfg)
+	if err != nil {
+		return cfg, err
 	}
-	if cfg.AgyBin == "" {
-		if p, err := exec.LookPath("agy"); err == nil {
-			if abs, err := filepath.Abs(p); err == nil {
-				cfg.AgyBin = abs
-			}
-		} else {
-			cfg.AgyBin = "agy"
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return cfg, err
+	}
+	if !filepath.IsAbs(cfg.CodexBin) || strings.TrimSpace(cfg.RelayModel) == "" {
+		return cfg, errors.New("missing Codex executable or explicit relay policy; rerun agy-codex-swarm install")
+	}
+	if cfg.RelayModel == "inherit" {
+		cfg.RelayModel = ""
+	} else if !filepath.IsAbs(cfg.AgyBin) {
+		return cfg, errors.New("missing agy executable; rerun agy-codex-swarm install")
+	}
+	return cfg, nil
+}
+
+// Never replace an unreadable or malformed user hooks file with an empty document.
+func readHooks(path string) (obj, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return obj{}, nil
 		}
 	}
-	if cfg.CodexBin == "" {
-		if p, err := exec.LookPath("codex"); err == nil {
-			if abs, err := filepath.Abs(p); err == nil {
-				cfg.CodexBin = abs
-			}
-		} else {
-			cfg.CodexBin = "codex"
-		}
+	if err != nil {
+		return nil, err
 	}
-	return cfg
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return obj{}, nil
+	}
+	var doc obj
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", path, err)
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("%s must contain a JSON object", path)
+	}
+	return doc, nil
 }
 
 func buildGlobalHookSpec(exe string) obj {
@@ -113,7 +130,7 @@ func runInstall(args []string) error {
 	fs.StringVar(&agyBin, "agy", "agy", "agy CLI executable path (used to auto-detect cheapest relay model)")
 	fs.StringVar(&codexBin, "codex", "codex", "Codex CLI executable path")
 	fs.StringVar(&codexModel, "codex-model", "", "default Codex model override (empty = follow ~/.codex/config.toml)")
-	fs.StringVar(&relayModel, "relay-model", "auto", "agy model for Codex single-step relay: auto (cheapest from `agy models`), inherit, or an explicit `agy models` ID")
+	fs.StringVar(&relayModel, "relay-model", "auto", "agy model for Codex single-step relay: auto (lightweight preference from `agy models`), inherit, or an explicit `agy models` ID")
 	fs.StringVar(&sandbox, "sandbox", "", "optional Codex sandbox override (empty = follow ~/.codex/config.toml)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -178,18 +195,13 @@ func runInstall(args []string) error {
 
 	// Merge into ~/.gemini/config/hooks.json without touching user's other namespaces.
 	hooksPath := filepath.Join(cfgDir, "hooks.json")
-	hooksDoc := obj{}
-	if raw, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &hooksDoc); err != nil {
-			return fmt.Errorf("existing %s is invalid JSON: %w", hooksPath, err)
-		}
+	hooksDoc, err := readHooks(hooksPath)
+	if err != nil {
+		return err
 	}
 	hooksDoc[hookNamespace] = buildGlobalHookSpec(exe)
 	encodedHooks, err := json.MarshalIndent(hooksDoc, "", "  ")
 	if err != nil {
-		return err
-	}
-	if err := atomicWriteFile(hooksPath, append(encodedHooks, '\n')); err != nil {
 		return err
 	}
 
@@ -206,12 +218,20 @@ func runInstall(args []string) error {
 		RelayModel: chosenRelay,
 		Sandbox:    sandbox,
 	}
+	if explicitInherit {
+		cfg.RelayModel = "inherit"
+	}
 	encodedCfg, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	cfgPath := filepath.Join(home, configFileRel)
 	if err := atomicWriteFile(cfgPath, append(encodedCfg, '\n')); err != nil {
+		return err
+	}
+
+	// Publish hooks only once the daemon configuration is ready.
+	if err := atomicWriteFile(hooksPath, append(encodedHooks, '\n')); err != nil {
 		return err
 	}
 
@@ -222,7 +242,7 @@ func runInstall(args []string) error {
 	fmt.Printf("  Codex:       %s (sandbox/model follow ~/.codex/config.toml unless overridden)\n", resolvedCodex)
 	switch {
 	case chosenRelay != "" && autoPicked:
-		fmt.Printf("  Relay model: %s (auto-selected cheapest from `agy models`)\n", chosenRelay)
+		fmt.Printf("  Relay model: %s (auto-selected lightweight model from `agy models`)\n", chosenRelay)
 	case chosenRelay != "":
 		fmt.Printf("  Relay model: %s (verified against `agy models`)\n", chosenRelay)
 	default:
@@ -245,19 +265,35 @@ func runUninstall() error {
 	cfgDir := filepath.Join(home, ".gemini", "config")
 	hooksPath := filepath.Join(cfgDir, "hooks.json")
 
-	if raw, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		var hooksDoc obj
-		if err := json.Unmarshal(raw, &hooksDoc); err == nil {
-			delete(hooksDoc, hookNamespace)
-			if len(hooksDoc) == 0 {
-				_ = os.Remove(hooksPath)
-			} else if encoded, err := json.MarshalIndent(hooksDoc, "", "  "); err == nil {
-				_ = atomicWriteFile(hooksPath, append(encoded, '\n'))
+	doc, err := readHooks(hooksPath)
+	if err != nil {
+		return err
+	}
+	if _, ok := doc[hookNamespace]; ok {
+		delete(doc, hookNamespace)
+		if len(doc) == 0 {
+			if err := os.Remove(hooksPath); err != nil {
+				return err
+			}
+		} else {
+			raw, err := json.MarshalIndent(doc, "", "  ")
+			if err != nil {
+				return err
+			}
+			if err := atomicWriteFile(hooksPath, append(raw, '\n')); err != nil {
+				return err
 			}
 		}
 	}
-	_ = os.RemoveAll(filepath.Join(cfgDir, "skills", "agy-codex-swarm"))
-	_ = os.Remove(filepath.Join(home, configFileRel))
+	skillDir := filepath.Join(cfgDir, "skills", "agy-codex-swarm")
+	for _, path := range []string{filepath.Join(skillDir, "SKILL.md"), filepath.Join(home, configFileRel)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.Remove(skillDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) {
+		return err
+	}
 	fmt.Println("Uninstalled agy-codex-swarm global hooks, skill, and config.")
 	return nil
 }
@@ -274,15 +310,19 @@ func runStatus() error {
 	}
 
 	hooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
-	installed := false
-	if raw, err := os.ReadFile(hooksPath); err == nil {
-		var doc obj
-		if json.Unmarshal(raw, &doc) == nil && doc[hookNamespace] != nil {
-			installed = true
-		}
+	doc, err := readHooks(hooksPath)
+	if err != nil {
+		return err
 	}
-	cfg := loadInstalledConfig(home)
+	installed := doc[hookNamespace] != nil
 	fmt.Printf("Global install: %v (%s)\n", installed, hooksPath)
+	cfg, err := loadInstalledConfig(home)
+	if err != nil {
+		if installed || !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		cfg.CodexBin = "codex"
+	}
 	fmt.Printf("Codex binary:   %s\n", cfg.CodexBin)
 	if cfg.CodexModel != "" {
 		fmt.Printf("Default model:  %s\n", cfg.CodexModel)
@@ -300,14 +340,14 @@ func runStatus() error {
 			if _, _, verr := resolveRelayModel(cfg.RelayModel, agyModels); verr != nil {
 				relayStatus += " (WARNING: no longer listed in `agy models`, run `agy-codex-swarm install` to refresh)"
 			} else if best, ok := pickCheapestRelayModel(agyModels); ok && best.ID == cfg.RelayModel {
-				relayStatus += " (verified cheapest)"
+				relayStatus += " (preferred lightweight model)"
 			} else {
 				relayStatus += " (verified)"
 			}
 		}
 		fmt.Printf("Relay model:    %s\n", relayStatus)
 	} else {
-		fmt.Printf("Relay model:    (inherit coordinator model; run `agy-codex-swarm install` to auto-select cheapest)\n")
+		fmt.Printf("Relay model:    (inherit coordinator model; run `agy-codex-swarm install` to select a lightweight relay)\n")
 	}
 
 	if models, err := QueryCodexModels(context.Background(), cfg.CodexBin); err == nil && len(models) > 0 {
@@ -379,7 +419,10 @@ func runDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg := loadInstalledConfig(home)
+	cfg, err := loadInstalledConfig(home)
+	if err != nil {
+		return err
+	}
 
 	if p, err := realDir(project); err == nil {
 		project = p
@@ -574,6 +617,13 @@ func ensureDaemonForSwarm(root string, ev HookEvent) (daemonMeta, error) {
 		return daemonMeta{}, errors.New("invalid conversation ID")
 	}
 	if err := ensurePrivateDir(root); err != nil {
+		return daemonMeta{}, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return daemonMeta{}, err
+	}
+	if _, err := loadInstalledConfig(home); err != nil {
 		return daemonMeta{}, err
 	}
 	shortID := ev.ConversationID[:12]

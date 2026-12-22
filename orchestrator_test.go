@@ -344,7 +344,10 @@ func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
 	if doc["existing"] == nil || doc[hookNamespace] == nil {
 		t.Fatalf("install lost existing hooks or missing namespace: %v", doc)
 	}
-	cfg := loadInstalledConfig(home)
+	cfg, err := loadInstalledConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.CodexBin != fakeCodex || cfg.RelayModel != "gemini-helium-low" || cfg.Sandbox != "" || cfg.CodexModel != "" {
 		t.Fatalf("unexpected installed config: %+v", cfg)
 	}

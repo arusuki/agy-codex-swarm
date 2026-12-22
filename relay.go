@@ -17,7 +17,7 @@ type AgyModelInfo struct {
 
 var (
 	ansiEscape  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	agyModelRow = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._:/-]*)\s{2,}(.+)$`)
+	agyModelRow = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._:/-]*)(?:\t+| {2,})(.+)$`)
 )
 
 // parseAgyModelsOutput parses `agy models` stdout, stripping spinner frames,
@@ -137,7 +137,7 @@ func pickCheapestRelayModel(models []AgyModelInfo, exclude ...string) (AgyModelI
 	for _, match := range matchers {
 		for _, m := range models {
 			low := strings.ToLower(m.ID)
-			if skip[low] {
+			if skip[low] || !strings.HasPrefix(low, "gemini-") || strings.Contains(low, "-pro-") || strings.Contains(low, "neon") || strings.Contains(low, "carbon") || strings.Contains(low, "orchestrator") {
 				continue
 			}
 			if match(low) {

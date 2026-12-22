@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -137,9 +136,9 @@ func buildGeminiOverlay(realHome, gemDir string, hookEntry obj) error {
 		}
 	}
 
-	mergedHooks := obj{}
-	if raw, err := os.ReadFile(filepath.Join(realCfg, "hooks.json")); err == nil {
-		_ = json.Unmarshal(raw, &mergedHooks)
+	mergedHooks, err := readHooks(filepath.Join(realCfg, "hooks.json"))
+	if err != nil {
+		return err
 	}
 	mergedHooks[hookNamespace] = hookEntry
 	if err := writePrivateFile(filepath.Join(cfgDir, "hooks.json"), []byte(jsonString(mergedHooks)+"\n")); err != nil {
