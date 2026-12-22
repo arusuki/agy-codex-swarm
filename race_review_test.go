@@ -6,7 +6,34 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestReviewStartStop(t *testing.T) {
+	store := setupTestBoard(t)
+	started := make(chan struct{})
+	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{
+		codex: "/usr/bin/true", project: t.TempDir(),
+	}, store, nil, func(_ string, state string) {
+		if state == "starting" {
+			close(started)
+		}
+	})
+	finished := make(chan struct{})
+	go func() { defer close(finished); _ = c.ensureStarted() }()
+	<-started
+	c.Stop("removed by swarm kill")
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout")
+	}
+	select {
+	case <-c.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("process leak")
+	}
+}
 
 func TestRosterSeparateWriters(t *testing.T) {
 	if dir := os.Getenv("AGYCX_TEST_ROSTER_DIR"); dir != "" {

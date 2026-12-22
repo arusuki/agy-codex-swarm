@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -11,6 +12,24 @@ func TestReviewModelCatalogTab(t *testing.T) {
 	rows := parseAgyModelsOutput("gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n")
 	if id, _, err := resolveRelayModel("auto", rows); err != nil || id != "gemini-4-hydrogen-low" {
 		t.Fatalf("id=%q rows=%v err=%v", id, rows, err)
+	}
+}
+
+func TestReviewWorkerStderrStaysLocal(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "offline.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nread first\necho LOCAL_DIAGNOSTIC_MARKER >&2\nexit 2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := setupOrchestrator(t, options{project: t.TempDir(), codex: script})
+	resp, _ := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	ev.ToolCall.Name = "post_message"
+	relay, _ := o.HandleHook(t.Context(), ev)
+	if strings.Contains(jsonString(resp), "LOCAL_DIAGNOSTIC_MARKER") {
+		t.Error("stderr copied to relay model prompt")
+	}
+	if strings.Contains(jsonString(relay), "LOCAL_DIAGNOSTIC_MARKER") {
+		t.Error("stderr copied to shared board post payload")
 	}
 }
 

@@ -321,6 +321,8 @@ type codexClient struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	startMu sync.Mutex
+	runMu   sync.Mutex
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
@@ -474,19 +476,18 @@ func (c *codexClient) ConsumeSteeredWake(latestMention int64) bool {
 }
 
 func (c *codexClient) ensureStarted() error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return errors.New("Codex worker stopped")
+	}
 	if c.started {
 		c.mu.Unlock()
 		return nil
 	}
-	if c.stopped {
-		reason := c.stopReason
-		c.mu.Unlock()
-		return fmt.Errorf("codex worker stopped: %s", reason)
-	}
-	c.started = true
 	c.mu.Unlock()
-
 	c.setActivity("starting")
 	cmd := exec.Command(c.codexBin, "app-server", "--stdio")
 	cmd.Dir = c.project
@@ -503,16 +504,29 @@ func (c *codexClient) ensureStarted() error {
 		_ = stdin.Close()
 		return err
 	}
+	// Stop must either prevent launch or observe the complete process and pipe.
+	c.mu.Lock()
+	if c.stopped || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return context.Canceled
+	}
 	if err := cmd.Start(); err != nil {
+		c.mu.Unlock()
 		_ = stdin.Close()
 		return err
 	}
 	c.cmd = cmd
+	c.writeMu.Lock()
 	c.stdin = stdin
+	c.writeMu.Unlock()
+	c.started = true
+	c.mu.Unlock()
 	go c.readLoop(stdout)
 
 	if err := c.connect(); err != nil {
-		c.Stop("connect failed: " + err.Error())
+		c.Stop("Codex connection failed")
 		return err
 	}
 	return nil
@@ -539,7 +553,6 @@ func (c *codexClient) connect() error {
 
 	params := obj{
 		"cwd":                   c.project,
-		"approvalPolicy":        "never",
 		"ephemeral":             false,
 		"developerInstructions": codexDeveloperInstructions(c.name),
 		"dynamicTools":          codexDynamicTools(),
@@ -614,10 +627,8 @@ func (c *codexClient) rpc(ctx context.Context, method string, params obj) (obj, 
 }
 
 func (c *codexClient) closedError(op string) error {
-	tail := c.stderr.String()
-	if tail != "" {
-		return fmt.Errorf("Codex App Server closed during %s (stderr: %s)", op, tail)
-	}
+	// Raw stderr stays in the private in-memory ring. This error may reach
+	// a different provider or a public swarm post.
 	return fmt.Errorf("Codex App Server closed during %s", op)
 }
 
@@ -637,7 +648,7 @@ func (c *codexClient) readLoop(r io.Reader) {
 	for scanner.Scan() {
 		var m obj
 		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
-			c.note("codex_protocol_error", "error", err.Error())
+			c.note("codex_protocol_error")
 			continue
 		}
 		method, _ := m["method"].(string)
@@ -729,11 +740,7 @@ func (c *codexClient) handleNotification(method string, p obj) {
 			c.setActivity("idle")
 			c.signalPause(turnPause{kind: pauseTurnDone})
 		} else {
-			errMsg := status
-			if turn["error"] != nil {
-				errMsg = fmt.Sprintf("%s: %s", status, jsonString(turn["error"]))
-			}
-			c.signalPause(turnPause{kind: pauseStopped, reason: "Codex turn " + errMsg})
+			c.signalPause(turnPause{kind: pauseStopped, reason: "Codex turn failed or was interrupted"})
 		}
 
 	case "serverRequest/resolved":
@@ -943,13 +950,14 @@ func formatDynamicResult(p obj, value obj, err error) obj {
 // RunOrResumeTurn blocks until the Codex worker finishes its turn, parks via swarm_wait,
 // hits an optional budget/error, or ctx is cancelled.
 func (c *codexClient) RunOrResumeTurn(ctx context.Context) (outbox []string, coveredSeq int64, summary string, stoppedNotice string) {
-	if stopped, reason := c.IsStopped(); stopped {
-		_ = c.board.Refresh()
-		return nil, c.board.Head(), "Codex worker stopped: " + reason, ""
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	if stopped, _ := c.IsStopped(); stopped {
+		return nil, c.Cursor(), "Codex worker stopped", ""
 	}
 	if err := c.ensureStarted(); err != nil {
-		_ = c.board.Refresh()
-		return nil, c.board.Head(), "Codex startup failed: " + err.Error(), fmt.Sprintf("@coordinator [codex:%s] failed to start: %s", c.name, err.Error())
+		c.Stop("Codex startup failed")
+		return nil, c.Cursor(), "Codex startup failed", fmt.Sprintf("@coordinator [codex:%s] failed to start. Check the local Codex installation.", c.name)
 	}
 
 	_ = c.board.Refresh()
@@ -1008,8 +1016,8 @@ drained:
 			if ctx.Err() != nil {
 				return nil, startHead, "Codex interrupted", ""
 			}
-			c.Stop(err.Error())
-			return nil, startHead, "Codex turn/start failed: " + err.Error(), fmt.Sprintf("@coordinator [codex:%s] stopped: %s", c.name, err.Error())
+			c.Stop("Codex turn/start failed")
+			return nil, c.Cursor(), "Codex turn/start failed", fmt.Sprintf("@coordinator [codex:%s] turn/start failed.", c.name)
 		}
 		turnObj, _ := res["turn"].(obj)
 		turnID, _ := turnObj["id"].(string)
@@ -1133,18 +1141,20 @@ func (c *codexClient) Stop(reason string) {
 	}
 	c.stopReason = reason
 	cmd := c.cmd
-	stdin := c.stdin
+	if cmd == nil {
+		close(c.done)
+	}
 	c.mu.Unlock()
 
 	c.interruptActiveTurn()
 	c.cancel()
 	c.cancelAllInFlight()
-	if stdin != nil {
-		c.writeMu.Lock()
-		_ = stdin.Close()
+	c.writeMu.Lock()
+	if c.stdin != nil {
+		_ = c.stdin.Close()
 		c.stdin = nil
-		c.writeMu.Unlock()
 	}
+	c.writeMu.Unlock()
 	if cmd != nil {
 		select {
 		case <-c.done:

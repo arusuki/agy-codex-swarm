@@ -276,8 +276,8 @@ func TestCodexClientTokenBudgetAndStderrCapture(t *testing.T) {
 	c2 := newCodexClient(t.Context(), "codex", modelSpec{}, optsCrash, store, nil, nil)
 	defer c2.Stop("test done")
 	_, _, _, notice2 := c2.RunOrResumeTurn(ctx)
-	if !strings.Contains(notice2, "simulated auth failure: token expired") {
-		t.Fatalf("expected stderr diagnostic in stop notice, got %q", notice2)
+	if !strings.Contains(c2.stderr.String(), "simulated auth failure: token expired") || notice2 == "" || strings.Contains(notice2, "token expired") {
+		t.Fatalf("stderr must be captured locally only, got %q", notice2)
 	}
 }
 
