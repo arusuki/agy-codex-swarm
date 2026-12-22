@@ -340,6 +340,7 @@ type codexClient struct {
 
 	inFlightMu sync.Mutex
 	inFlight   map[string]context.CancelFunc
+	readMu     sync.Mutex // serialize page delivery with cursor updates and steer checks
 
 	mu             sync.Mutex
 	model          string // explicit per-worker model (empty => follow ~/.codex/config.toml)
@@ -855,15 +856,46 @@ func (c *codexClient) spawnToolCall(rawID any, p obj) {
 			delete(c.inFlight, reqKey)
 			c.inFlightMu.Unlock()
 		}()
-		val, err := c.execDynamicTool(reqCtx, p)
-		if reqCtx.Err() != nil {
-			return
-		}
-		_ = c.send(obj{"id": rawID, "result": formatDynamicResult(p, val, err)})
+		c.dispatchTool(reqCtx, p, func(val obj, err error) error {
+			return c.sendContext(reqCtx, obj{"id": rawID, "result": formatDynamicResult(p, val, err)})
+		})
 	}()
 }
 
-func (c *codexClient) execDynamicTool(ctx context.Context, p obj) (obj, error) {
+// The app-server may resolve a request while we are reading the board or
+// waiting to write stdin. Only a successful, live reply advances the cursor.
+func (c *codexClient) dispatchTool(ctx context.Context, p obj, reply func(obj, error) error) {
+	val, err := c.prepareTool(ctx, p)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil || p["tool"] != "read_board" {
+		_ = reply(val, err)
+		return
+	}
+	if c.deliverRead(ctx, val, reply) {
+		c.syncRoster(c.ModelLabel(), c.Cursor())
+	}
+}
+
+func (c *codexClient) deliverRead(ctx context.Context, val obj, reply func(obj, error) error) bool {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if ctx.Err() != nil || reply(val, nil) != nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.stopped {
+		return false
+	}
+	for _, msg := range val["messages"].([]BoardMessage) {
+		c.markReadLocked(msg.Seq)
+	}
+	return true
+}
+
+func (c *codexClient) prepareTool(ctx context.Context, p obj) (obj, error) {
 	c.mu.Lock()
 	validThread := p["threadId"] == c.threadID && (c.turnID == "" || p["turnId"] == c.turnID)
 	if !validThread {
@@ -919,16 +951,19 @@ func (c *codexClient) execDynamicTool(ctx context.Context, p obj) (obj, error) {
 			return nil, errors.New("cannot refresh swarm board")
 		}
 		msgs, head := c.board.ReadFor(since, limit, seqs)
-		c.mu.Lock()
-		for _, msg := range msgs {
-			c.markReadLocked(msg.Seq)
-		}
-		cursor := c.cursor
-		c.mu.Unlock()
-		c.syncRoster(c.ModelLabel(), cursor)
 		next := since
 		if len(seqs) > 0 {
-			next = cursor
+			// Preview the contiguous prefix without acknowledging this page.
+			page := make(map[int64]bool, len(msgs))
+			for _, msg := range msgs {
+				page[msg.Seq] = true
+			}
+			c.mu.Lock()
+			next = c.cursor
+			for page[next+1] || c.readSeqs[next+1] {
+				next++
+			}
+			c.mu.Unlock()
 		} else if len(msgs) > 0 {
 			next = msgs[len(msgs)-1].Seq
 		}
@@ -1181,13 +1216,15 @@ drained:
 // Steer injects an arriving @mention directly into an active in-progress Codex turn
 // via Codex App Server's native turn/steer RPC (race-free via expectedTurnId).
 func (c *codexClient) Steer(seq int64, fromAgent, text string) bool {
+	c.readMu.Lock()
 	c.mu.Lock()
 	tid := c.threadID
 	turnID := c.turnID
 	waiting := c.waitResume != nil
 	stopped := c.stopped
-	already := seq <= c.steeredSeq
+	already := seq <= c.steeredSeq || seq <= c.cursor || c.readSeqs[seq]
 	c.mu.Unlock()
+	c.readMu.Unlock()
 
 	if stopped || tid == "" || turnID == "" || waiting || already {
 		return false

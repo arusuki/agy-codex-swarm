@@ -82,6 +82,9 @@ func (o *Orchestrator) restoreWorkers() error {
 	if err := o.board.Refresh(); err != nil {
 		return err
 	}
+	// Existing mentions are handled by the restored worker's next board
+	// read. Only new posts can have arrived during a live turn.
+	o.lastSteerAt = o.board.Head()
 	members := o.board.Members()
 	if len(members) > 0 && members["coordinator"].ConversationID != o.rootCID {
 		return errors.New("swarm coordinator identity mismatch")

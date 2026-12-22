@@ -12,6 +12,20 @@ import (
 	"time"
 )
 
+// Unit tests without a subprocess consume the tool result directly.
+func (c *codexClient) execDynamicTool(ctx context.Context, p obj) (obj, error) {
+	var result obj
+	err := ctx.Err()
+	c.dispatchTool(ctx, p, func(v obj, e error) error {
+		result, err = v, e
+		return nil
+	})
+	if result == nil && err == nil {
+		err = ctx.Err()
+	}
+	return result, err
+}
+
 // TestHelperCodexAppServer acts as a fake `codex app-server --stdio` subprocess
 // when invoked with GO_TEST_CODEX_HELPER=1.
 func TestHelperCodexAppServer(t *testing.T) {
