@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the same isolated acceptance cases locally and on both macOS runners.
+# Run the same isolated acceptance cases locally and on macOS and Linux runners.
 set -euo pipefail
 bundle=${1:-bin/agy-codex-swarm}
 agy_bin=$(command -v agy)

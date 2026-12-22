@@ -1,0 +1,101 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Optional existing tag to build with the current Linux test harness
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}-${{ inputs.source_tag || 'head' }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+      SOURCE_DIR: ${{ inputs.source_tag && 'bin/source' || '.' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check out tagged source for an existing release
+        if: inputs.source_tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.source_tag }}
+          path: bin/source
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ env.SOURCE_DIR }}/go.mod
+          cache: false
+
+      - name: Check target, formatting and vet
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          git rev-parse HEAD
+          test "$(go env GOARCH)" = "${{ matrix.arch }}"
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: Install pinned test CLIs and tmux
+        run: |
+          if ! command -v tmux; then
+            sudo apt-get update -qq
+            sudo apt-get install -y tmux
+          fi
+          bash .github/install-test-clis.sh
+
+      - name: Run Go tests including native swarm contracts
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          agy_bin=$(command -v agy)
+          AGY_OFFLINE_BIN="$agy_bin" go test -race -count=1 -timeout=5m -v ./...
+
+      - name: Build and verify static binary
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          exe="$GITHUB_WORKSPACE/bin/agy-codex-swarm"
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$exe" .
+          file "$exe" | grep 'statically linked'
+          go version -m "$exe" | grep -F "vcs.revision=$(git rev-parse HEAD)"
+          "$exe" --help
+
+      - name: Run offline acceptance suite
+        run: bash tests/e2e.sh bin/agy-codex-swarm
+
+      - name: Package tested binary
+        run: |
+          archive="agy-codex-swarm-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "$archive" README.md -C bin agy-codex-swarm
+          sha256sum "$archive"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: agy-codex-swarm-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0

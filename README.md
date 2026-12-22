@@ -1,6 +1,7 @@
 # agy-codex-swarm
 
-[![CI](https://github.com/arusuki/agy-codex-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/arusuki/agy-codex-swarm/actions/workflows/ci.yml)
+[![macOS](https://github.com/arusuki/agy-codex-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/arusuki/agy-codex-swarm/actions/workflows/ci.yml)
+[![Linux](https://github.com/arusuki/agy-codex-swarm/actions/workflows/linux.yml/badge.svg)](https://github.com/arusuki/agy-codex-swarm/actions/workflows/linux.yml)
 
 在**正常的原生 `agy /swarm`** 中无缝加入 Codex CLI 成员——**直接开 `agy`，敲 `/swarm xxx` 就行**。
 
@@ -10,18 +11,27 @@
 
 ## 快速开始（推荐：正常 `agy` 直接用 `/swarm`）
 
-需要 macOS 和已登录的 `agy` CLI 与 `codex` CLI。可从 [GitHub Releases](https://github.com/arusuki/agy-codex-swarm/releases/latest) 下载 Apple Silicon（`arm64`）或 Intel（`amd64`）压缩包和 `SHA256SUMS`。将两个文件放在同一目录，校验后解压并安装。Hook 会记录程序的绝对路径，请保留安装位置。
+支持 macOS 和 Linux 的 x86-64（`amd64`）及 ARM64（`arm64`）。先安装并登录 `agy` 和 `codex` CLI。从 [GitHub Releases](https://github.com/arusuki/agy-codex-swarm/releases/latest) 下载对应的 `agy-codex-swarm-<系统>-<架构>.tar.gz` 和 `SHA256SUMS`。Linux 包使用 `linux`，macOS 包使用 `darwin`。将两个文件放在同一目录，校验后解压并安装。Hook 会记录程序的绝对路径，请保留安装位置。
 
 ```sh
 (
   set -e
+  case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=darwin ;;
+    *) exit 1 ;;
+  esac
   case "$(uname -m)" in
-    arm64) arch=arm64 ;;
+    arm64|aarch64) arch=arm64 ;;
     x86_64) arch=amd64 ;;
     *) exit 1 ;;
   esac
-  archive="agy-codex-swarm-darwin-$arch.tar.gz"
-  grep -F "  $archive" SHA256SUMS | shasum -a 256 -c -
+  archive="agy-codex-swarm-$os-$arch.tar.gz"
+  if command -v sha256sum >/dev/null; then
+    grep -F "  $archive" SHA256SUMS | sha256sum -c -
+  else
+    grep -F "  $archive" SHA256SUMS | shasum -a 256 -c -
+  fi
   mkdir -p "$HOME/.local/bin"
   tar -xzf "$archive" -C "$HOME/.local/bin" agy-codex-swarm
   "$HOME/.local/bin/agy-codex-swarm" install
@@ -92,7 +102,7 @@ agy
 
 端到端用例还需要 Python 3 和 tmux。脚本使用临时 HOME、真实 CLI 和本机回环模型桩。工作区用例会在临时 Git 仓库运行 Codex 沙箱命令，需要系统允许启动该沙箱。
 
-GitHub Actions 在 Apple Silicon 和 Intel Mac 上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 22 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。通过验收的二进制会打包为工作流构件。
+GitHub Actions 在 macOS 与 Linux 的 amd64、arm64 原生运行器上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 22 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。通过验收的二进制会打包为工作流构件。Linux 版本使用 `CGO_ENABLED=0` 静态链接。要为已有版本补构建 Linux 包，可在 Linux 工作流中手动指定 `source_tag`，例如 `v0.3.0`。
 
 ```sh
 go vet ./...

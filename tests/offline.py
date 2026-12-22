@@ -43,7 +43,7 @@ binary = opt.bundle.resolve(strict=True)
 agy_bin = opt.agy.resolve(strict=True)
 codex_bin = Path(shutil.which("codex")).resolve()
 
-root = Path(tempfile.mkdtemp(prefix=f"agycx-e2e-{opt.mode}-", dir="/private/tmp")).resolve()
+root = Path(tempfile.mkdtemp(prefix=f"agycx-e2e-{opt.mode}-", dir="/tmp")).resolve()
 print(f"E2E_ROOT={root} mode={opt.mode} conflict={opt.conflict}", flush=True)
 
 home = root / "home"
@@ -555,7 +555,7 @@ env = {
     "TMPDIR": str(tmp),
     "AGY_SWARM_DAEMON_ROOT": str(daemon_root),
     "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-    "LANG": "en_US.UTF-8",
+    "LANG": "C.UTF-8" if sys.platform == "linux" else "en_US.UTF-8",
     "TERM": "xterm-256color",
     "GEMINI_API_KEY": "e2e-secret",
     "GOOGLE_GEMINI_BASE_URL": url,
