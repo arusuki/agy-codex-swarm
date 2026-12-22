@@ -20,7 +20,7 @@ const (
 	skillRelPath  = "skills/agy-codex-swarm"
 )
 
-// frontEnv describes how hooks and the session skill are injected into agy.
+// frontEnv describes how hooks and the session skill are injected into agy in direct-launch mode.
 type frontEnv struct {
 	cwd            string
 	geminiDir      string // non-empty when using zero-pollution --gemini_dir overlay
@@ -35,7 +35,6 @@ func probeAgyCapabilities(ctx context.Context, agyBin, tmpDir string) (supportsG
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	// Check --help for --no-server (added in agy 1.6+).
 	helpCmd := exec.CommandContext(probeCtx, agyBin, "--help")
 	helpCmd.Dir = tmpDir
 	helpCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + tmpDir, "AGY_CLI_DISABLE_AUTO_UPDATE=true"}
@@ -43,7 +42,6 @@ func probeAgyCapabilities(ctx context.Context, agyBin, tmpDir string) (supportsG
 		supportsNoServer = true
 	}
 
-	// Check --gemini_dir support without touching user HOME.
 	probeGem := filepath.Join(tmpDir, "probe-gem")
 	_ = os.MkdirAll(probeGem, 0700)
 	verCmd := exec.CommandContext(probeCtx, agyBin, "--gemini_dir", probeGem, "--version")
@@ -69,12 +67,13 @@ func buildHookSpec(exe, socket, keyFile, sessionID string, preInvTimeoutSec int)
 	}
 }
 
-// prepareFrontEnv sets up session hooks & skill cleanly.
-// Primary path uses --gemini_dir overlay so $project is never modified.
-// Fallback path creates a temporary .agents only when --gemini_dir is unavailable.
+// prepareFrontEnv sets up session hooks & skill cleanly for direct launcher mode.
 func prepareFrontEnv(ctx context.Context, o options, runDir, realHome, socket, keyFile, sessionID string) (*frontEnv, error) {
 	supportsGemDir, supportsNoSrv := probeAgyCapabilities(ctx, o.agy, runDir)
-	preInvTimeout := max(300, int(o.timeout.Seconds())+60)
+	preInvTimeout := 86400
+	if o.timeout > 0 {
+		preInvTimeout = max(300, int(o.timeout.Seconds())+60)
+	}
 	hookEntry := buildHookSpec(o.exe, socket, keyFile, sessionID, preInvTimeout)
 
 	fe := &frontEnv{
@@ -92,7 +91,6 @@ func prepareFrontEnv(ctx context.Context, o options, runDir, realHome, socket, k
 		return fe, nil
 	}
 
-	// Fallback if a future agy drops --gemini_dir.
 	if err := prepareFallbackAgents(fe, runDir, hookEntry); err != nil {
 		return nil, err
 	}
@@ -118,7 +116,6 @@ func buildGeminiOverlay(realHome, gemDir string, hookEntry obj) error {
 		return err
 	}
 
-	// Mirror any other top-level entries in real ~/.gemini (except antigravity-cli and config).
 	if entries, err := os.ReadDir(realGem); err == nil {
 		for _, e := range entries {
 			name := e.Name()
@@ -129,7 +126,6 @@ func buildGeminiOverlay(realHome, gemDir string, hookEntry obj) error {
 		}
 	}
 
-	// Mirror user's ~/.gemini/config/* entries except hooks.json and skills.
 	realCfg := filepath.Join(realGem, "config")
 	if entries, err := os.ReadDir(realCfg); err == nil {
 		for _, e := range entries {
@@ -141,7 +137,6 @@ func buildGeminiOverlay(realHome, gemDir string, hookEntry obj) error {
 		}
 	}
 
-	// Merge hooks.json without touching user's real file.
 	mergedHooks := obj{}
 	if raw, err := os.ReadFile(filepath.Join(realCfg, "hooks.json")); err == nil {
 		_ = json.Unmarshal(raw, &mergedHooks)
@@ -151,7 +146,6 @@ func buildGeminiOverlay(realHome, gemDir string, hookEntry obj) error {
 		return err
 	}
 
-	// Mirror user skills and inject session skill.
 	skillsDir := filepath.Join(cfgDir, "skills")
 	if err := os.MkdirAll(skillsDir, 0700); err != nil {
 		return err

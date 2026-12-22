@@ -1,62 +1,61 @@
 # agy-codex-swarm
 
-在**单个原生 `agy /swarm` 交互会话**中无缝混编 Gemini 与 Codex CLI 成员。
+在**正常的原生 `agy /swarm`** 中无缝加入 Codex CLI 成员——**直接开 `agy`，敲 `/swarm xxx` 就行**。
 
-- **原汁原味的原生 `/swarm`**：Coordinator 与 Gemini 成员直接使用 `agy` 原生的 `swarm`、`read_board`、`post_message`、`swarm_wait` 工具、原生 `Alt+S` Board/Roster 与 `/agents` 树，无需第二套后台 `agy`、无需假 Gemini 服务器、无需轮询脚本或 MCP 替代工具。
-- **100% 原生 Roster 状态**：任何命名为 `codex` 或 `codex-*` 的 swarm 成员会自动由 `codex app-server` 驱动，在 `Alt+S` 中实时显示原生 `● working` ↔ `○ waiting`、真实 Codex 模型名、原生计入顶部 `M waiting`，支持按 `Enter` 查看工作摘要，并支持原生双向 `@mention` 唤醒与执行中 `turn/steer` 实时插话。
-- **零项目目录污染**：优先通过 `--gemini_dir` 临时覆盖层加载会话级 Hook 与 Skill，保留已有 Google 登录、用户全局配置与项目 `.agents`，不修改工作区文件。
+- **零启动器依赖**：执行一次 `agy-codex-swarm install` 后，平时直接运行正常 `agy`，在任意项目、任意对话里输入 `/swarm ...` 即可添加 `codex` 或 `codex-*` 成员；非 swarm 对话零侵入，退出 `agy` 时后台按需守护进程自动清理。
+- **100% 原生 Roster 与双向唤醒**：`codex` / `codex-*` 在 `Alt+S` 中实时显示原生 `● working` ↔ `○ waiting`、真实 Codex 模型名、计入顶部 `M waiting`、支持按 `Enter` 查看轨迹，支持原生 `@mention` 双向唤醒与执行中 `turn/steer` 实时插话。
+- **动态 Codex 模型选择 & 无多余限制**：
+  - 所有沙箱权限、默认模型、reasoning effort 默认直接沿用你的 `~/.codex/config.toml`；
+  - 没有任何人为的 `max-turns`、`max-tools`、`max-front`、`timeout` 硬上限；
+  - 支持 `swarm(action="models")` 实时发现本机 Codex 模型、支持同一局里给不同 `codex-*` 成员动态指定不同模型与推理强度（如 `gpt-6.3-astra:high`），并支持原生 `swarm(action="model")` 中途热切换（保留 Codex 线程上下文）。
 
-## 构建与运行
+## 快速开始（推荐：正常 `agy` 直接用 `/swarm`）
 
 需要 macOS、Go 1.25+、已登录的 `agy` CLI 与 `codex` CLI。
 
 ```sh
 go build -o bin/agy-codex-swarm .
-bin/agy-codex-swarm --help
+./bin/agy-codex-swarm install
+# 可选：为 Codex 的单次原生发帖中继指定最轻量模型（例如 flash_lite）
+# ./bin/agy-codex-swarm install --relay-model flash_lite
 ```
 
-在目标项目目录中运行：
+安装完成后，像平时一样直接启动 `agy`：
 
 ```sh
-~/dev/agy-codex-swarm/bin/agy-codex-swarm \
-  --project "$PWD" \
-  --model gemini-4-hydrogen-low \
-  --codex-model gpt-5.4 \
-  --relay-model flash_lite \
-  --max-turns 4 --max-tools 24 --timeout 20m \
-  '检查项目入口并向 @gemini 发送简短评审意见，不要修改文件。'
+agy
 ```
 
-也可以省略任务参数，进入交互式原生 `/swarm` 会话后按需添加 `codex`、`codex-2` 或 Gemini 成员：
+在对话里直接用原生 `/swarm` 即可，例如：
+- `/swarm 让 codex 和 gemini 一起评审这个项目的架构`
+- `/swarm 让 codex-arch 用 gpt-6.3-astra:high 做设计，codex-test 用 gpt-6.2-sol 写测试`
+- 中途想换模型或移除成员，直接让 Coordinator 用原生 `swarm(action="model", name="codex", model="...")` 或 `swarm(action="kill", name="codex")`。
+
+查看状态或卸载：
 
 ```sh
-~/dev/agy-codex-swarm/bin/agy-codex-swarm --project "$PWD"
+./bin/agy-codex-swarm status
+./bin/agy-codex-swarm uninstall
 ```
 
-## 常用参数
+## 可选：直接命令行启动模式
 
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--project` | `.` | `agy` 与 Codex 共享的可信项目目录 |
-| `--agy` / `--codex` | `agy` / `codex` | 指定 CLI 可执行文件路径 |
-| `--model` | 本机默认 | 前台 `agy` 模型 |
-| `--codex-model` | 本机默认 | Codex 线程模型（同时展示在 Roster 模型列） |
-| `--relay-model` | 继承 | 可选，为 `codex` 子会话单次原生发帖中继指定最轻量模型（如 `flash_lite`） |
-| `--workspace-write` | `false` | 允许 Codex 在项目沙箱内写入（默认 `read-only`） |
-| `--no-gemini` | `false` | 仅启动 Coordinator + Codex，不自动要求添加默认 Gemini worker |
-| `--max-turns` | `12` | 单个 Codex 成员的 `turn/start` 次数上限（触发后仅停止该 Codex 成员，保留前台会话） |
-| `--max-tools` | `120` | 单个 Codex 成员的板工具调用上限（触发后优雅停止该成员） |
-| `--max-codex-tokens` | `0` | 单个 Codex 成员累计 token 上限（0 表示关闭；触发后优雅停止该成员） |
-| `--max-front` | `120` | 前台所有会话 `PostInvocation` 总次数上限（0 表示关闭） |
-| `--monitor-file` | 空 | 输出 0600 权限的本地 JSON 状态快照文件 |
-| `--trace` | 空 | 输出 0600 权限的元数据 JSONL 轨迹日志（不覆盖已有文件） |
+如果需要一次性隔离运行、输出 `--monitor-file` / `--trace` 或临时指定可选限制（默认全部为 `0` = 不限制）：
+
+```sh
+./bin/agy-codex-swarm --project "$PWD" '检查项目入口并向 @gemini 发送评审意见'
+```
 
 ## 架构概览
 
-1. **`board.go`**：轻量 Go Board 状态机，严格对齐 `agy` 原生 `board.jsonl` / `members.json` 结构与 `board/mentions.go` `@mention` 规则，安全合并写入并保留 `agy` 未知字段。
-2. **`codex.go`**：异步 `codex app-server --stdio` JSON-RPC 2.0 客户端，独立 goroutine 执行 `read_board` / `post_message` / `swarm_wait` 动态工具，支持 `serverRequest/resolved` 取消、`turn/steer` 中途注入、`thread/tokenUsage/updated` 预算熔断与 8 KiB stderr 诊断缓存。
-3. **`orchestrator.go`**：统一团队状态机与 Hook 编排器。`PreInvocation` 拦截 `codex` / `codex-*` 成员运行真实 Codex 推理（Roster 显示原生 `● working`），结束后由 `PreToolUse` 原样覆写原生 `post_message` 唤醒队友，再由 `PostInvocation` 返回 `terminationBehavior: "terminate"` 干净停泊为原生 `○ waiting`。
-4. **`hook.go` & `env.go`**：私有 `0600` Unix Socket + `0600` 密钥文件鉴权（不将密钥泄露到前台进程环境变量），并通过 `--gemini_dir` 覆盖层实现零工作区修改（若未来版本移除该参数则自动回退到隔离目录）。
+| 文件 | 职责 |
+|---|---|
+| `board.go` | 轻量 Go Board 状态机，严格对齐 `agy` 原生 `board.jsonl` / `members.json` 结构与 `@mention` 规则 |
+| `codex.go` | 异步 `codex app-server --stdio` JSON-RPC 2.0 客户端：支持 `model/list` 动态模型发现、按成员/按 turn 切模型、并发动态工具、`serverRequest/resolved` 取消与 `turn/steer` |
+| `orchestrator.go` | 统一团队状态机与 Hook 编排器：处理 `codex` / `codex-*` 成员的原生 `PreInvocation` 推理、`PreToolUse` 原样中继与 `PostInvocation` 停泊 |
+| `daemon.go` | `install` / `uninstall` / `status` 与按需懒启动的 per-swarm `_daemon`（监听父 `agy` PID，退出即自动清理） |
+| `hook.go` | `0600` Unix Socket + `0600` 密钥文件鉴权与零字节透传 `_hook` 客户端 |
+| `env.go` & `main.go` | CLI 入口及直接启动模式下的 `--gemini_dir` 零污染覆盖层 |
 
 ## 测试与验收
 
@@ -65,10 +64,11 @@ go vet ./...
 go test -race ./...
 go build -o bin/agy-codex-swarm .
 AGY_OFFLINE_BIN="$(command -v agy)" go test -race -count=1 -run TestContractNativeSwarm .
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode normal
+# 裸 agy + install + /swarm + 动态选模型/中途切模型端到端验收
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode normal --conflict
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode repeat
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode steer
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode resume
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode kill
 ```

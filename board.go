@@ -20,7 +20,7 @@ import (
 const (
 	boardTimeLayout = "2006-01-02 15:04:05"
 	maxBoardBytes   = 32 << 20
-	maxPostBytes    = 16384
+	maxPostBytes    = 2 << 20
 )
 
 // BoardMessage matches agy's native filestore board.jsonl record schema.

@@ -42,7 +42,7 @@ func TestHelperCodexAppServer(t *testing.T) {
 			send(obj{"id": id, "result": obj{"userAgent": "mock-codex"}})
 		case "initialized":
 		case "thread/start":
-			send(obj{"id": id, "result": obj{"thread": obj{"id": threadID}}})
+			send(obj{"id": id, "result": obj{"thread": obj{"id": threadID}, "model": "gpt-default-from-config"}})
 		case "thread/name/set":
 			send(obj{"id": id, "result": obj{}})
 		case "turn/interrupt":
@@ -169,7 +169,7 @@ func TestCodexClientWaitAndResume(t *testing.T) {
 		maxTurns:   2,
 		maxTools:   20,
 	}
-	c := newCodexClient(t.Context(), "codex", opts, store, nil, nil)
+	c := newCodexClient(t.Context(), "codex", modelSpec{}, opts, store, nil, nil)
 	defer c.Stop("test done")
 
 	// First call runs until Codex calls swarm_wait and returns the queued post!
@@ -211,7 +211,7 @@ func TestCodexClientMidTurnSteer(t *testing.T) {
 		maxTurns:   2,
 		maxTools:   20,
 	}
-	c := newCodexClient(t.Context(), "codex", opts, store, nil, nil)
+	c := newCodexClient(t.Context(), "codex", modelSpec{}, opts, store, nil, nil)
 	defer c.Stop("test done")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -256,7 +256,7 @@ func TestCodexClientTokenBudgetAndStderrCapture(t *testing.T) {
 		maxTools:       20,
 		maxCodexTokens: 100,
 	}
-	c := newCodexClient(t.Context(), "codex", opts, store, nil, nil)
+	c := newCodexClient(t.Context(), "codex", modelSpec{}, opts, store, nil, nil)
 	defer c.Stop("test done")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -273,10 +273,47 @@ func TestCodexClientTokenBudgetAndStderrCapture(t *testing.T) {
 	optsCrash := opts
 	optsCrash.codex = makeMockCodexScript(t, "crash")
 	optsCrash.maxCodexTokens = 0
-	c2 := newCodexClient(t.Context(), "codex", optsCrash, store, nil, nil)
+	c2 := newCodexClient(t.Context(), "codex", modelSpec{}, optsCrash, store, nil, nil)
 	defer c2.Stop("test done")
 	_, _, _, notice2 := c2.RunOrResumeTurn(ctx)
 	if !strings.Contains(notice2, "simulated auth failure: token expired") {
 		t.Fatalf("expected stderr diagnostic in stop notice, got %q", notice2)
+	}
+}
+
+func TestParseModelSpecAndResolvedDefault(t *testing.T) {
+	for _, tc := range []struct {
+		raw, model, effort string
+	}{
+		{"", "", ""},
+		{"gpt-6.3-astra", "gpt-6.3-astra", ""},
+		{"gpt-6.3-astra:high", "gpt-6.3-astra", "high"},
+		{"gpt-6.3-astra (xhigh)", "gpt-6.3-astra", "xhigh"},
+		{"codex:gpt-6.2-sol:low", "gpt-6.2-sol", "low"},
+		{"gpt-6.2-sol medium", "gpt-6.2-sol", "medium"},
+	} {
+		got := parseModelSpec(tc.raw)
+		if got.model != tc.model || got.effort != tc.effort {
+			t.Errorf("parseModelSpec(%q) = %+v, want {%q %q}", tc.raw, got, tc.model, tc.effort)
+		}
+	}
+
+	// Verify resolvedModel from thread/start is displayed when model was omitted.
+	store := setupTestBoard(t)
+	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{
+		codex:   makeMockCodexScript(t, "wait_resume"),
+		project: t.TempDir(),
+	}, store, nil, nil)
+	defer c.Stop("done")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, _, _, _ = c.RunOrResumeTurn(ctx)
+	if got := c.ModelLabel(); got != "gpt-default-from-config" {
+		t.Fatalf("expected resolved default model label, got %q", got)
+	}
+	// Mid-session dynamic model switch updates label immediately.
+	c.SetModel(parseModelSpec("gpt-6.3-astra:high"))
+	if got := c.ModelLabel(); got != "gpt-6.3-astra (high)" {
+		t.Fatalf("expected switched model label, got %q", got)
 	}
 }

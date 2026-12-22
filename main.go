@@ -1,5 +1,5 @@
-// agy-codex-swarm launches an interactive native agy /swarm session where any
-// worker named "codex" or "codex-*" is seamlessly powered by Codex App Server.
+// agy-codex-swarm enables native Codex CLI workers (named "codex" or "codex-*")
+// inside standard interactive `agy /swarm` sessions.
 package main
 
 import (
@@ -26,14 +26,14 @@ type options struct {
 	model          string
 	codexModel     string
 	relayModel     string
-	sandbox        string
+	sandbox        string // empty => follow ~/.codex/config.toml
 	noGemini       bool
-	timeout        time.Duration
-	stallAfter     time.Duration
-	maxFront       int
-	maxTools       int
-	maxTurns       int
-	maxCodexTokens int64
+	timeout        time.Duration // 0 => unlimited
+	stallAfter     time.Duration // 0 => disabled
+	maxFront       int           // 0 => unlimited
+	maxTools       int           // 0 => unlimited
+	maxTurns       int           // 0 => unlimited
+	maxCodexTokens int64         // 0 => unlimited
 	monitorFile    string
 	trace          string
 	task           string
@@ -43,24 +43,29 @@ type options struct {
 func parseArgs(args []string) (o options, err error) {
 	fs := flag.NewFlagSet("agy-codex-swarm", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "Usage: agy-codex-swarm [options] ['initial task']")
-		fmt.Fprintln(fs.Output(), "Starts a native interactive agy /swarm session with Codex CLI workers (any worker named codex or codex-*).")
+		fmt.Fprintln(fs.Output(), "Usage:")
+		fmt.Fprintln(fs.Output(), "  agy-codex-swarm install [flags]     Install hooks & skill so normal `agy` + `/swarm` supports Codex workers")
+		fmt.Fprintln(fs.Output(), "  agy-codex-swarm uninstall           Remove global hooks, skill, and config")
+		fmt.Fprintln(fs.Output(), "  agy-codex-swarm status              Show install status, live Codex models, and active swarm daemons")
+		fmt.Fprintln(fs.Output(), "  agy-codex-swarm [flags] ['task']    Launch a standalone interactive agy /swarm session directly")
+		fmt.Fprintln(fs.Output(), "\nDirect-launch flags (all artificial limits default to 0 = unlimited; Codex sandbox/model follow ~/.codex/config.toml):")
 		fs.PrintDefaults()
 	}
 	fs.StringVar(&o.project, "project", ".", "trusted project directory shared by agy and Codex")
 	fs.StringVar(&o.agy, "agy", "agy", "agy CLI executable")
 	fs.StringVar(&o.codex, "codex", "codex", "Codex CLI executable")
 	fs.StringVar(&o.model, "model", "", "front agy model (default: agy selection)")
-	fs.StringVar(&o.codexModel, "codex-model", "", "Codex worker model (default: Codex selection)")
+	fs.StringVar(&o.codexModel, "codex-model", "", "default Codex model override (default: follow ~/.codex/config.toml or dynamic swarm model)")
 	fs.StringVar(&o.relayModel, "relay-model", "", "optional lightweight agy model for Codex relay turns (e.g. flash_lite)")
-	write := fs.Bool("workspace-write", false, "allow Codex workers to edit files in the project sandbox (default: read-only)")
+	fs.StringVar(&o.sandbox, "sandbox", "", "optional Codex sandbox override: read-only, workspace-write, or danger-full-access (default: follow ~/.codex/config.toml)")
+	write := fs.Bool("workspace-write", false, "shorthand for --sandbox=workspace-write")
 	fs.BoolVar(&o.noGemini, "no-gemini", false, "start with Coordinator + Codex only (do not request a default Gemini worker)")
-	fs.DurationVar(&o.timeout, "timeout", 2*time.Hour, "maximum session duration, including idle time")
-	fs.DurationVar(&o.stallAfter, "stall-after", 3*time.Minute, "quiet duration with unread mentions before monitor reports stalled")
-	fs.IntVar(&o.maxFront, "max-front", 120, "stop session after this many front PostInvocation events (0 disables)")
-	fs.IntVar(&o.maxTools, "max-tools", 120, "limit board tool calls per Codex worker")
-	fs.IntVar(&o.maxTurns, "max-turns", 12, "limit turn/start calls per Codex worker")
-	fs.Int64Var(&o.maxCodexTokens, "max-codex-tokens", 0, "stop Codex worker at reported cumulative thread tokens (0 disables)")
+	fs.DurationVar(&o.timeout, "timeout", 0, "optional session wall-clock timeout (0 = unlimited)")
+	fs.DurationVar(&o.stallAfter, "stall-after", 3*time.Minute, "quiet duration with unread mentions before monitor reports stalled (0 disables)")
+	fs.IntVar(&o.maxFront, "max-front", 0, "optional limit on front PostInvocation events (0 = unlimited)")
+	fs.IntVar(&o.maxTools, "max-tools", 0, "optional limit on board tool calls per Codex worker (0 = unlimited)")
+	fs.IntVar(&o.maxTurns, "max-turns", 0, "optional limit on turn/start calls per Codex worker (0 = unlimited)")
+	fs.Int64Var(&o.maxCodexTokens, "max-codex-tokens", 0, "optional limit on cumulative thread tokens per Codex worker (0 = unlimited)")
 	fs.StringVar(&o.monitorFile, "monitor-file", "", "create a new private JSON status file updated on state change")
 	fs.StringVar(&o.trace, "trace", "", "create a new private metadata-only JSONL trace log")
 
@@ -68,14 +73,10 @@ func parseArgs(args []string) (o options, err error) {
 		return o, err
 	}
 	o.task = strings.TrimSpace(strings.Join(fs.Args(), " "))
-	if len(o.task) > maxPostBytes {
-		return o, errors.New("task exceeds 16384 bytes")
+	if o.timeout < 0 || o.stallAfter < 0 || o.maxFront < 0 || o.maxTools < 0 || o.maxTurns < 0 || o.maxCodexTokens < 0 {
+		return o, errors.New("limits and durations must be non-negative (see --help)")
 	}
-	if o.timeout <= 0 || o.stallAfter <= 0 || o.maxFront < 0 || o.maxTools <= 0 || o.maxTurns <= 0 || o.maxCodexTokens < 0 {
-		return o, errors.New("invalid timeout or budget flags (see --help)")
-	}
-	o.sandbox = "read-only"
-	if *write {
+	if *write && o.sandbox == "" {
 		o.sandbox = "workspace-write"
 	}
 	if o.project, err = realDir(o.project); err != nil {
@@ -118,10 +119,6 @@ func jsonString(v any) string {
 }
 
 func buildInitialPrompt(o options, cwdDiffers bool) string {
-	codexLabel := o.codexModel
-	if codexLabel == "" {
-		codexLabel = "default"
-	}
 	var b strings.Builder
 	b.WriteString("/swarm ")
 	if o.task != "" {
@@ -133,7 +130,7 @@ func buildInitialPrompt(o options, cwdDiffers bool) string {
 	if cwdDiffers {
 		fmt.Fprintf(&b, "Note: Your shell working directory is a temporary launcher root; run commands inside %q.\n", o.project)
 	}
-	fmt.Fprintf(&b, "Any swarm worker named \"codex\" or starting with \"codex-\" is automatically backed by Codex CLI (model: %s, sandbox: %s). All other worker names run as native Gemini workers.\n", codexLabel, o.sandbox)
+	b.WriteString("Any swarm worker named \"codex\" or starting with \"codex-\" is automatically backed by Codex CLI (following ~/.codex/config.toml by default; omit model or pass any Codex model ID / <model>:<effort>, or call swarm(action=\"models\") to inspect live Codex models). All other worker names run as native Gemini workers.\n")
 	if o.task != "" {
 		if o.noGemini {
 			b.WriteString("Add worker \"codex\" with the user task below as its brief. Let @codex work and report back on the board, then verify and summarize the result for the user in the user's language.\n")
@@ -142,7 +139,7 @@ func buildInitialPrompt(o options, cwdDiffers bool) string {
 		}
 		fmt.Fprintf(&b, "<user_task>%s</user_task>", jsonString(o.task))
 	} else {
-		b.WriteString("Wait for the user's instructions before adding workers. You can add native Gemini workers and Codex workers (named codex or codex-*) using the standard swarm tool.")
+		b.WriteString("Wait for the user's instructions before adding workers.")
 	}
 	return b.String()
 }
@@ -192,7 +189,6 @@ func launch(o options) error {
 		return err
 	}
 
-	// Keep Unix socket path short on macOS regardless of TMPDIR length.
 	rawTmp, err := os.MkdirTemp("/tmp", "agy-cx-")
 	if err != nil {
 		return err
@@ -205,9 +201,13 @@ func launch(o options) error {
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
-	timedCtx, stopTimer := context.WithTimeout(sigCtx, o.timeout)
-	defer stopTimer()
-	ctx, cancel := context.WithCancelCause(timedCtx)
+	parentCtx := sigCtx
+	if o.timeout > 0 {
+		var stopTimer context.CancelFunc
+		parentCtx, stopTimer = context.WithTimeout(sigCtx, o.timeout)
+		defer stopTimer()
+	}
+	ctx, cancel := context.WithCancelCause(parentCtx)
 	defer cancel(nil)
 
 	sessionID := randHex(12)
@@ -289,8 +289,24 @@ func launch(o options) error {
 }
 
 func run(args []string) error {
-	if len(args) == 4 && args[0] == "_hook" {
-		return runHookClient(args[1], args[2], args[3], os.Stdin, os.Stdout)
+	if len(args) > 0 {
+		switch args[0] {
+		case "_hook":
+			if len(args) == 1 {
+				return runAutoHookClient(os.Stdin, os.Stdout)
+			}
+			if len(args) == 4 {
+				return runHookClient(args[1], args[2], args[3], os.Stdin, os.Stdout)
+			}
+		case "_daemon":
+			return runDaemon(args[1:])
+		case "install":
+			return runInstall(args[1:])
+		case "uninstall":
+			return runUninstall()
+		case "status":
+			return runStatus()
+		}
 	}
 	o, err := parseArgs(args)
 	if err != nil {

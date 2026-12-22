@@ -96,21 +96,7 @@ func (hs *hookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// runHookClient implements the `_hook <socket> <keyfile> <sessionID>` subcommand
-// invoked by agy's command hooks.
-func runHookClient(socket, keyFile, sessionID string, in io.Reader, out io.Writer) error {
-	// Silently pass through if another unrelated agy session discovers a fallback workspace hook.
-	if os.Getenv(sessionEnvKey) != sessionID {
-		return nil
-	}
-	rawIn, err := io.ReadAll(io.LimitReader(in, 4<<20))
-	if err != nil {
-		return nil
-	}
-	var ev HookEvent
-	if err := json.Unmarshal(rawIn, &ev); err != nil {
-		return nil
-	}
+func postHookToSocket(socket, keyFile string, ev HookEvent, rawIn []byte, out io.Writer) error {
 	keyBytes, err := os.ReadFile(keyFile)
 	if err != nil {
 		return nil
@@ -120,12 +106,14 @@ func runHookClient(socket, keyFile, sessionID string, in io.Reader, out io.Write
 		return nil
 	}
 
-	// PreInvocation blocks while Codex runs a full turn; other hooks are short control calls.
-	timeout := 15 * time.Second
+	var ctx context.Context
+	var cancel context.CancelFunc
 	if ev.Event == "PreInvocation" {
-		timeout = 4 * time.Hour
+		// No artificial cap on Codex turn duration; exits cleanly if agy cancels the hook.
+		ctx, cancel = context.WithCancel(context.Background())
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	tr := &http.Transport{
@@ -160,4 +148,70 @@ func runHookClient(socket, keyFile, sessionID string, in io.Reader, out io.Write
 	}
 	_, err = out.Write(body)
 	return err
+}
+
+// runHookClient implements `_hook <socket> <keyfile> <sessionID>` (direct launcher mode).
+func runHookClient(socket, keyFile, sessionID string, in io.Reader, out io.Writer) error {
+	if os.Getenv(sessionEnvKey) != sessionID {
+		return nil
+	}
+	rawIn, err := io.ReadAll(io.LimitReader(in, 4<<20))
+	if err != nil {
+		return nil
+	}
+	var ev HookEvent
+	if err := json.Unmarshal(rawIn, &ev); err != nil {
+		return nil
+	}
+	return postHookToSocket(socket, keyFile, ev, rawIn, out)
+}
+
+// runAutoHookClient implements `_hook` (zero-arg global install mode for normal `agy` + `/swarm`).
+// Non-swarm conversations exit in microseconds with 0 bytes stdout.
+func runAutoHookClient(in io.Reader, out io.Writer) error {
+	// If this agy was launched by the direct CLI wrapper, let the wrapper's hook handle it.
+	if os.Getenv(sessionEnvKey) != "" {
+		return nil
+	}
+	rawIn, err := io.ReadAll(io.LimitReader(in, 4<<20))
+	if err != nil {
+		return nil
+	}
+	var ev HookEvent
+	if err := json.Unmarshal(rawIn, &ev); err != nil || !uuidPattern.MatchString(ev.ConversationID) {
+		return nil
+	}
+
+	root := daemonRootDir()
+
+	// Fast O(1) lookup for already-known swarm conversations (coordinator, gemini, codex*).
+	if meta, ok := lookupDaemonByCID(root, ev.ConversationID); ok {
+		return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+	}
+
+	// Lazily spawn a per-swarm daemon on the first Codex-relevant swarm call!
+	if ev.Event == "PreToolUse" && ev.ToolCall.Name == "swarm" {
+		action, _ := ev.ToolCall.Args["action"].(string)
+		name, _ := ev.ToolCall.Args["name"].(string)
+		if action == "models" || (action == "add" && IsCodexMember(name)) {
+			meta, err := ensureDaemonForSwarm(root, ev)
+			if err != nil {
+				return nil
+			}
+			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+		}
+		return nil
+	}
+
+	// Newly spawned swarm members (codex*, gemini) aren't in by-cid yet on their very first hook.
+	if ev.Event == "SessionStart" || ev.Event == "PreInvocation" || ev.Event == "PostToolUse" {
+		if _, err := os.Stat(root); err != nil {
+			return nil // Zero active daemons on this machine => instant passthrough.
+		}
+		if meta, ok := discoverDaemonForMember(root, ev.ConversationID); ok {
+			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+		}
+	}
+
+	return nil
 }

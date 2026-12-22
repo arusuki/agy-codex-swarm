@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -47,7 +48,7 @@ type MonitorReport struct {
 }
 
 // Orchestrator is the unified Go state machine coordinating native agy hooks,
-// the native swarm board files, Codex worker slots, and local status monitoring.
+// the native swarm board files, dynamic Codex workers/models, and local monitoring.
 type Orchestrator struct {
 	opts       options
 	ctx        context.Context
@@ -58,28 +59,50 @@ type Orchestrator struct {
 	traceMu    sync.Mutex
 	monitorInf os.FileInfo
 
-	mu          sync.Mutex
-	rootCID     string
-	frontCalls  int
-	activities  map[string]string // member name -> working | waiting | stopped | unknown
-	codexSlots  map[string]*codexSlot
-	lastSteerAt int64
-	quietSince  time.Time
-	lastReport  MonitorReport
-	closed      bool
+	mu               sync.Mutex
+	rootCID          string
+	frontCalls       int
+	activities       map[string]string // member name -> working | waiting | stopped | unknown
+	codexSlots       map[string]*codexSlot
+	workerModels     map[string]modelSpec // per-worker dynamically chosen Codex model/effort
+	cachedModels     []CodexModelInfo
+	modelsLoaded     bool
+	injectModelsNext bool
+	lastSteerAt      int64
+	quietSince       time.Time
+	lastReport       MonitorReport
+	closed           bool
 }
 
 func NewOrchestrator(ctx context.Context, cancel context.CancelCauseFunc, opts options, brainDir string, traceFile *os.File) *Orchestrator {
 	return &Orchestrator{
-		opts:       opts,
-		ctx:        ctx,
-		cancel:     cancel,
-		brainDir:   brainDir,
-		board:      NewBoardStore(),
-		traceFile:  traceFile,
-		activities: map[string]string{},
-		codexSlots: map[string]*codexSlot{},
+		opts:         opts,
+		ctx:          ctx,
+		cancel:       cancel,
+		brainDir:     brainDir,
+		board:        NewBoardStore(),
+		traceFile:    traceFile,
+		activities:   map[string]string{},
+		codexSlots:   map[string]*codexSlot{},
+		workerModels: map[string]modelSpec{},
 	}
+}
+
+// BindCoordinator pre-binds the orchestrator to a known coordinator conversation
+// (used when auto-daemon is lazily spawned mid-session on the first swarm tool call).
+func (o *Orchestrator) BindCoordinator(rootCID, artifactDir string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.rootCID != "" {
+		return
+	}
+	o.rootCID = rootCID
+	swarmDir := filepath.Join(o.brainDir, rootCID, ".system_generated", "swarm")
+	if artifactDir != "" {
+		swarmDir = filepath.Join(artifactDir, ".system_generated", "swarm")
+	}
+	o.board.Bind(swarmDir)
+	o.activities["coordinator"] = "working"
 }
 
 func (o *Orchestrator) Note(kind string, attrs ...any) {
@@ -170,7 +193,7 @@ func (o *Orchestrator) identifyMember(ev HookEvent) (role string, known bool) {
 	}
 
 	o.mu.Lock()
-	if o.rootCID == "" && ev.Event == "SessionStart" {
+	if o.rootCID == "" && (ev.Event == "SessionStart" || (ev.Event == "PreToolUse" && ev.ToolCall.Name == "swarm")) {
 		o.rootCID = ev.ConversationID
 		swarmDir := filepath.Join(o.brainDir, ev.ConversationID, ".system_generated", "swarm")
 		if ev.ArtifactDir != "" {
@@ -204,7 +227,14 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	if s, ok := o.codexSlots[name]; ok {
 		return s
 	}
-	client := newCodexClient(o.ctx, name, o.opts, o.board, o.Note, func(member, state string) {
+	spec := o.workerModels[name]
+	// Also inherit copy-group model spec if coordinator passed `n` or `tasks` under base name (e.g., "codex" -> "codex-1").
+	if spec.model == "" && spec.effort == "" {
+		if prefix, ok := copyGroupPrefix(name); ok {
+			spec = o.workerModels[prefix]
+		}
+	}
+	client := newCodexClient(o.ctx, name, spec, o.opts, o.board, o.Note, func(member, state string) {
 		o.mu.Lock()
 		o.activities[member] = state
 		o.mu.Unlock()
@@ -212,8 +242,52 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	s := &codexSlot{name: name, client: client, phase: phaseIdle}
 	o.codexSlots[name] = s
 	o.activities[name] = "starting"
-	o.Note("codex_registered", "worker", name)
+	o.Note("codex_registered", "worker", name, "model", spec.model, "effort", spec.effort)
 	return s
+}
+
+func (o *Orchestrator) getCodexModels(ctx context.Context) []CodexModelInfo {
+	o.mu.Lock()
+	if o.modelsLoaded {
+		out := append([]CodexModelInfo(nil), o.cachedModels...)
+		o.mu.Unlock()
+		return out
+	}
+	bin := o.opts.codex
+	o.mu.Unlock()
+
+	models, err := QueryCodexModels(ctx, bin)
+	if err != nil {
+		o.Note("codex_models_error", "error", err.Error())
+		return nil
+	}
+	o.mu.Lock()
+	o.cachedModels = models
+	o.modelsLoaded = true
+	o.mu.Unlock()
+	return models
+}
+
+func formatCodexModelsNote(models []CodexModelInfo) string {
+	if len(models) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[Codex Swarm Models] Any worker named \"codex\" or \"codex-*\" runs on Codex CLI. Omit model to use Codex's default, or pass any model ID below (optionally with :effort, e.g. gpt-6.3-astra:high) to swarm(action=\"add\"|\"model\"):\n")
+	for _, m := range models {
+		fmt.Fprintf(&b, "- %s", m.ID)
+		if m.DisplayName != "" && !strings.EqualFold(m.DisplayName, m.ID) {
+			fmt.Fprintf(&b, " (%s)", m.DisplayName)
+		}
+		if m.IsDefault {
+			b.WriteString(" [default]")
+		}
+		if len(m.Efforts) > 0 {
+			fmt.Fprintf(&b, " [efforts: %s]", strings.Join(m.Efforts, ", "))
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // HandleHook processes every agy hook event and returns (response, hasBody).
@@ -241,6 +315,19 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 		}
 		o.setMemberActivity(role, "working")
 		o.publishMonitor(time.Now())
+		if role == "coordinator" {
+			o.mu.Lock()
+			wantModels := o.injectModelsNext
+			o.injectModelsNext = false
+			o.mu.Unlock()
+			if wantModels {
+				if note := formatCodexModelsNote(o.getCodexModels(ctx)); note != "" {
+					return obj{
+						"injectSteps": []obj{{"systemMessage": obj{"systemMessage": note}}},
+					}, true
+				}
+			}
+		}
 		return nil, false
 
 	case "PreToolUse":
@@ -283,18 +370,66 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 }
 
 func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, bool) {
-	// Only intervene on swarm(action="add", name="codex*") if user configured --relay-model.
-	if ev.ToolCall.Name == "swarm" && o.opts.relayModel != "" {
-		action, _ := ev.ToolCall.Args["action"].(string)
-		name, _ := ev.ToolCall.Args["name"].(string)
-		if action == "add" && IsCodexMember(name) {
+	if ev.ToolCall.Name != "swarm" {
+		// Empty response => true passthrough (0 bytes stdout). Never auto-approve arbitrary tools.
+		return nil, false
+	}
+	action, _ := ev.ToolCall.Args["action"].(string)
+	name, _ := ev.ToolCall.Args["name"].(string)
+	rawModel, _ := ev.ToolCall.Args["model"].(string)
+
+	switch action {
+	case "add":
+		if !IsCodexMember(name) {
+			return nil, false
+		}
+		spec := parseModelSpec(rawModel)
+		o.mu.Lock()
+		o.workerModels[name] = spec
+		o.mu.Unlock()
+		o.Note("codex_add_intercept", "worker", name, "model", spec.model, "effort", spec.effort)
+
+		// Rewrite agy's model arg so agy never rejects Codex model names (like "gpt-6.3-astra").
+		if o.opts.relayModel != "" || rawModel != "" {
 			return obj{
 				"decision":  "allow",
 				"overwrite": obj{"model": o.opts.relayModel},
 			}, true
 		}
+		return nil, false
+
+	case "model":
+		if !IsCodexMember(name) {
+			return nil, false
+		}
+		spec := parseModelSpec(rawModel)
+		o.mu.Lock()
+		o.workerModels[name] = spec
+		var matched []*codexSlot
+		for sName, slot := range o.codexSlots {
+			if sName == name {
+				matched = append(matched, slot)
+			} else if pfx, ok := copyGroupPrefix(sName); ok && pfx == name {
+				o.workerModels[sName] = spec
+				matched = append(matched, slot)
+			}
+		}
+		o.mu.Unlock()
+
+		for _, slot := range matched {
+			slot.client.SetModel(spec)
+			_ = o.board.SyncMember(slot.name, slot.client.ModelLabel(), 0)
+		}
+		o.Note("codex_model_switch", "worker", name, "model", spec.model, "effort", spec.effort)
+		if o.opts.relayModel != "" || rawModel != "" {
+			return obj{
+				"decision":  "allow",
+				"overwrite": obj{"model": o.opts.relayModel},
+			}, true
+		}
+		return nil, false
 	}
-	// Empty response => true passthrough (0 bytes stdout). Never auto-approve arbitrary tools.
+
 	return nil, false
 }
 
@@ -304,17 +439,50 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 	case "swarm":
 		action, _ := ev.ToolCall.Args["action"].(string)
 		name, _ := ev.ToolCall.Args["name"].(string)
-		if action == "kill" && IsCodexMember(name) {
-			o.mu.Lock()
-			slot := o.codexSlots[name]
-			o.mu.Unlock()
-			if slot != nil {
-				slot.client.Stop("removed by swarm kill")
+		switch action {
+		case "models":
+			if role == "coordinator" {
+				o.mu.Lock()
+				o.injectModelsNext = true
+				o.mu.Unlock()
+				go func() { _ = o.getCodexModels(o.ctx) }()
 			}
-		}
-		if action == "add" && IsCodexMember(name) {
-			slot := o.getOrCreateCodexSlot(name)
-			_ = o.board.SyncMember(name, slot.client.ModelLabel(), 0)
+		case "kill":
+			if IsCodexMember(name) {
+				o.mu.Lock()
+				slot := o.codexSlots[name]
+				o.mu.Unlock()
+				if slot != nil {
+					slot.client.Stop("removed by swarm kill")
+				}
+			}
+		case "add":
+			if IsCodexMember(name) {
+				// Handle both single worker ("codex") and sharded copies ("codex-1".."codex-k").
+				for mName, m := range o.board.Members() {
+					if !IsCodexMember(mName) || m.IsKilled() {
+						continue
+					}
+					if mName == name || strings.HasPrefix(mName, name+"-") {
+						slot := o.getOrCreateCodexSlot(mName)
+						_ = o.board.SyncMember(mName, slot.client.ModelLabel(), 0)
+					}
+				}
+			}
+		case "model":
+			if IsCodexMember(name) {
+				o.mu.Lock()
+				slots := make([]*codexSlot, 0, len(o.codexSlots))
+				for sName, slot := range o.codexSlots {
+					if sName == name || strings.HasPrefix(sName, name+"-") {
+						slots = append(slots, slot)
+					}
+				}
+				o.mu.Unlock()
+				for _, slot := range slots {
+					_ = o.board.SyncMember(slot.name, slot.client.ModelLabel(), 0)
+				}
+			}
 		}
 
 	case "post_message":
@@ -365,14 +533,12 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	slot.mu.Lock()
 	phase := slot.phase
 
-	// Multi-post drain: still relaying remaining messages from the same Codex turn.
 	if phase == phaseRelaying && len(slot.outbox) > 0 {
 		slot.relayedThisInv = false
 		slot.mu.Unlock()
 		return relayPromptResponse(), true
 	}
 
-	// If a prior wake arrived for a message already delivered via turn/steer, park cleanly without wasting a Codex turn.
 	_ = o.board.Refresh()
 	if phase == phaseIdle && slot.client.ConsumeSteeredWake(o.board.UnreadMention(role)) {
 		slot.phase = phaseParking
@@ -391,8 +557,6 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	_ = o.board.SyncMember(role, slot.client.ModelLabel(), 0)
 	o.publishMonitor(time.Now())
 
-	// Block PreInvocation while codex app-server executes the real turn!
-	// Because agy keeps the subagent RUNNING during PreInvocation, Alt+S natively shows ● working.
 	outbox, coveredSeq, summary, stoppedNotice := slot.client.RunOrResumeTurn(ctx)
 
 	slot.mu.Lock()
@@ -478,7 +642,6 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 
 	if phase == phaseRelaying {
 		if relayed && len(slot.outbox) > 0 {
-			// Successfully relayed one post; let the next PreInvocation drain the next queued post.
 			slot.relayedThisInv = false
 			slot.mu.Unlock()
 			return nil, false
@@ -496,7 +659,6 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 					}},
 				}, true
 			}
-			// Safety fallback: flush directly to board.jsonl so zero Codex messages are ever lost.
 			remaining := append([]string(nil), slot.outbox...)
 			slot.outbox = nil
 			slot.phase = phaseIdle
@@ -611,7 +773,7 @@ func (o *Orchestrator) publishMonitor(now time.Time) {
 	for name, slot := range o.codexSlots {
 		turns, tools, tokens, _, _ := slot.client.Stats()
 		stopped, stopReason := slot.client.IsStopped()
-		entry := obj{"turns": turns, "tools": tools, "tokens": tokens, "stopped": stopped}
+		entry := obj{"turns": turns, "tools": tools, "tokens": tokens, "model": slot.client.ModelLabel(), "stopped": stopped}
 		if stopReason != "" {
 			entry["stop_reason"] = stopReason
 		}
@@ -660,7 +822,7 @@ func (o *Orchestrator) publishMonitor(now time.Time) {
 			if o.quietSince.IsZero() || o.lastReport.Head != head || o.lastReport.Reason != reason {
 				o.quietSince = now
 			}
-			if now.Sub(o.quietSince) >= o.opts.stallAfter {
+			if o.opts.stallAfter > 0 && now.Sub(o.quietSince) >= o.opts.stallAfter {
 				state = "stalled"
 			} else {
 				state = "pending"

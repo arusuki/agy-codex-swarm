@@ -259,3 +259,104 @@ func TestMonitorOwnershipAndTraceNoClobber(t *testing.T) {
 		t.Fatalf("expected os.ErrExist for existing trace, got %v", err)
 	}
 }
+
+func TestDynamicPerWorkerModelAndMidSessionSwitch(t *testing.T) {
+	o, swarmDir := setupOrchestrator(t, options{})
+
+	// swarm(add, name="codex", model="gpt-6.3-astra:high") captures per-worker model
+	// and clears agy's model arg so agy inherits its own model cleanly.
+	addEv := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	addEv.ToolCall.Name = "swarm"
+	addEv.ToolCall.Args = obj{"action": "add", "name": "codex", "model": "gpt-6.3-astra:high", "brief": "design"}
+	resp, has := o.HandleHook(t.Context(), addEv)
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "" {
+		t.Fatalf("expected cleared agy model overwrite, got %v %v", resp, has)
+	}
+	slot := o.getOrCreateCodexSlot("codex")
+	if got := slot.client.ModelLabel(); got != "gpt-6.3-astra (high)" {
+		t.Fatalf("worker model = %q, want %q", got, "gpt-6.3-astra (high)")
+	}
+
+	// Mid-session swarm(model, name="codex", model="gpt-6.2-sol:low") switches model & updates members.json.
+	swEv := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	swEv.ToolCall.Name = "swarm"
+	swEv.ToolCall.Args = obj{"action": "model", "name": "codex", "model": "gpt-6.2-sol:low"}
+	resp, has = o.HandleHook(t.Context(), swEv)
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "" {
+		t.Fatalf("expected model switch overwrite, got %v %v", resp, has)
+	}
+	if got := slot.client.ModelLabel(); got != "gpt-6.2-sol (low)" {
+		t.Fatalf("switched model = %q, want %q", got, "gpt-6.2-sol (low)")
+	}
+	raw, err := os.ReadFile(filepath.Join(swarmDir, "members.json"))
+	if err != nil || !strings.Contains(string(raw), "gpt-6.2-sol (low)") {
+		t.Fatalf("members.json did not reflect switched model: %v %s", err, string(raw))
+	}
+
+	// swarm(models) triggers live Codex model list injection on coordinator's next PreInvocation.
+	o.mu.Lock()
+	o.cachedModels = []CodexModelInfo{{ID: "gpt-6.3-astra", IsDefault: true, Efforts: []string{"low", "high"}}}
+	o.modelsLoaded = true
+	o.mu.Unlock()
+	modelsEv := HookEvent{Event: "PostToolUse", ConversationID: testCoordID}
+	modelsEv.ToolCall.Name = "swarm"
+	modelsEv.ToolCall.Args = obj{"action": "models"}
+	o.HandleHook(t.Context(), modelsEv)
+
+	preResp, hasPre := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCoordID})
+	if !hasPre || !strings.Contains(jsonString(preResp), "gpt-6.3-astra") {
+		t.Fatalf("expected Codex models injected on PreInvocation after swarm(models), got %v %v", preResp, hasPre)
+	}
+}
+
+func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfgDir := filepath.Join(home, ".gemini", "config")
+	if err := os.MkdirAll(cfgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hooksPath := filepath.Join(cfgDir, "hooks.json")
+	if err := os.WriteFile(hooksPath, []byte(`{"existing":{"SessionStart":[]}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fakeCodex := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(fakeCodex, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runInstall([]string{"--codex", fakeCodex, "--relay-model", "flash_lite"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc obj
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["existing"] == nil || doc[hookNamespace] == nil {
+		t.Fatalf("install lost existing hooks or missing namespace: %v", doc)
+	}
+	cfg := loadInstalledConfig(home)
+	if cfg.CodexBin != fakeCodex || cfg.RelayModel != "flash_lite" || cfg.Sandbox != "" || cfg.CodexModel != "" {
+		t.Fatalf("unexpected installed config: %+v", cfg)
+	}
+
+	if err := runUninstall(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc = nil
+	_ = json.Unmarshal(raw, &doc)
+	if doc["existing"] == nil || doc[hookNamespace] != nil {
+		t.Fatalf("uninstall did not cleanly remove only our namespace: %v", doc)
+	}
+	if _, err := os.Stat(filepath.Join(home, configFileRel)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("config file not removed on uninstall: %v", err)
+	}
+}

@@ -19,7 +19,7 @@ parser.add_argument("bundle", type=Path)
 parser.add_argument("agy", type=Path)
 parser.add_argument(
     "--mode",
-    choices=["normal", "repeat", "resume", "steer", "builtin", "kill", "tokens", "limit"],
+    choices=["bare", "normal", "repeat", "resume", "steer", "builtin", "kill", "tokens", "limit"],
     default="normal",
 )
 parser.add_argument("--conflict", action="store_true", help="Pre-populate project/.agents to verify zero mutation")
@@ -122,7 +122,30 @@ def handle_codex_responses(d):
     outputs = [v for v in d.get("input", []) if isinstance(v, dict) and v.get("type") == "function_call_output"]
     last = json.dumps(outputs[-1:])
     all_inp = json.dumps(d.get("input", []))
-    note("codex_llm", gen=i, outputs=len(outputs))
+    note("codex_llm", gen=i, outputs=len(outputs), model=d.get("model"), effort=(d.get("reasoning") or {}).get("effort"))
+
+    if opt.mode == "bare":
+        if i == 0:
+            codex_in_turn1.set()
+            assert d.get("model") == "gpt-6.3-astra", f"Expected dynamically chosen model gpt-6.3-astra, got {d.get('model')}"
+            assert (d.get("reasoning") or {}).get("effort") == "high", f"Expected effort high, got {d.get('reasoning')}"
+            return sse_codex_tool(i, "read_board", {"since": 0})
+        if i == 1:
+            allow_codex_finish1.wait(15)
+            return sse_codex_tool(i, "post_message", {"text": f"@gemini PING {ping_num}"})
+        if i == 2:
+            # Finish turn 1 so coordinator can switch model via swarm(action="model") before turn 2!
+            return sse_codex_done(i)
+        if i == 3:
+            assert d.get("model") == "gpt-6.2-sol", f"Expected mid-session switched model gpt-6.2-sol, got {d.get('model')}"
+            assert (d.get("reasoning") or {}).get("effort") == "low", f"Expected switched effort low, got {d.get('reasoning')}"
+            note("dynamic_model_switch_verified")
+            return sse_codex_tool(i, "read_board", {"since": 3})
+        if i == 4:
+            codex_done.set()
+            return sse_codex_done(i)
+        codex_done.set()
+        return sse_codex_done(i)
 
     if opt.mode == "builtin":
         if i == 0:
@@ -214,6 +237,25 @@ def handle_gemini_req(body: bytes):
             step = coord_step
             coord_step += 1
         note("coord_llm", step=step)
+        if opt.mode == "bare":
+            if step == 0:
+                return {"functionCall": {"name": "swarm", "args": {"action": "models"}}}
+            if step == 1:
+                assert "[Codex Swarm Models]" in raw_txt and "gpt-6.3-astra" in raw_txt, "Coordinator did not receive live Codex model/list!"
+                note("codex_models_discovered")
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "gemini", "brief": "Collaborate with @codex."}}}
+            if step == 2:
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "model": "gpt-6.3-astra:high", "brief": task_marker}}}
+            if step == 3:
+                return {"text": "Bare swarm team started with dynamic Codex model."}
+            if step == 4:
+                # Mid-session user asks to switch Codex model & ping Codex!
+                return {"functionCall": {"name": "swarm", "args": {"action": "model", "name": "codex", "model": "gpt-6.2-sol:low"}}}
+            if step == 5:
+                if "post_message" in tools:
+                    return {"functionCall": {"name": "post_message", "args": {"text": "@codex Now check again with your new model"}}}
+                return {"text": "Model switched."}
+            return {"text": "Model switched and pinged."}
         if step == 0:
             return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "gemini", "brief": "Collaborate with @codex on the board."}}}
         if step == 1:
@@ -263,8 +305,8 @@ def handle_gemini_req(body: bytes):
     if gstep == 2:
         assert f"PING {ping_num}" in raw_txt, f"Gemini did not see PING {ping_num}"
         gemini_replied_r1.set()
-        if opt.mode == "kill":
-            return {"text": "Received round 1 before kill."}
+        if opt.mode in ("kill", "bare"):
+            return {"text": "Received round 1 cleanly."}
         return {"functionCall": {"name": "post_message", "args": {"text": f"@codex PONG {ping_num + 7}"}}}
     if gstep == 3:
         return {"functionCall": {"name": "swarm_wait", "args": {"since": 4, "mentions_only": True}}}
@@ -358,11 +400,13 @@ elif opt.mode == "limit":
     argv += ["--max-tools", "1"]
 argv.append(task_marker)
 
+daemon_root = root / "daemon"
 env = {
     "PATH": os.environ["PATH"],
     "HOME": str(home),
     "CODEX_HOME": str(cxhome),
     "TMPDIR": str(tmp),
+    "AGY_SWARM_DAEMON_ROOT": str(daemon_root),
     "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
     "LANG": "en_US.UTF-8",
     "TERM": "xterm-256color",
@@ -371,6 +415,12 @@ env = {
     "NO_PROXY": "127.0.0.1,localhost",
     "BROWSER": "/usr/bin/false",
 }
+
+if opt.mode == "bare":
+    # Install global hooks + skill into isolated HOME, then launch BARE `agy` directly!
+    res = subprocess.run([str(binary), "install", "--codex", str(codex_bin)], env=env, capture_output=True, text=True, check=True)
+    print(res.stdout.strip(), flush=True)
+    argv = [str(agy_bin), "--new-project", "--sandbox", "--model", "Local UI", "-i", f"/swarm {task_marker}"]
 
 tc = ["tmux", "-f", "/dev/null", "-S", str(root / "tmux.sock")]
 def tm(*a):
@@ -412,7 +462,7 @@ try:
         elif codex_in_turn1.is_set():
             break
 
-    if opt.mode in ("normal", "repeat", "resume", "kill"):
+    if opt.mode in ("bare", "normal", "repeat", "resume", "kill"):
         assert codex_in_turn1.wait(20), f"Codex never entered turn 1; pane:\n{capture('fail_t1')}"
         time.sleep(1.0)
         tm("send-keys", "M-s")
@@ -420,12 +470,33 @@ try:
         p_work = capture("working")
         assert "🐝 codex" in p_work and "● working" in p_work, f"Expected native ● working for codex:\n{p_work}"
         assert "unknown (external)" not in p_work, f"Unexpected external fallback:\n{p_work}"
+        if opt.mode == "bare":
+            assert "gpt-6.3-astra (high)" in p_work, f"Expected dynamic model in Roster:\n{p_work}"
         note("roster_working_ok")
         allow_codex_finish1.set()
     else:
         allow_codex_finish1.set()
 
-    if opt.mode == "kill":
+    if opt.mode == "bare":
+        assert gemini_replied_r1.wait(20), f"Gemini did not receive round 1 in bare mode:\n{capture('fail_bare_r1')}"
+        time.sleep(1.5)
+        # Switch model mid-session via bare agy user prompt!
+        if "Roster ·" in tm("capture-pane", "-p"):
+            tm("send-keys", "q")
+            time.sleep(0.3)
+        tm("send-keys", "-l", "Switch codex to gpt-6.2-sol:low and ping @codex")
+        tm("send-keys", "Enter")
+        assert codex_done.wait(25), f"bare mode round 2 did not finish:\n{capture('fail_bare_r2')}"
+        assert any(e["tag"] == "codex_models_discovered" for e in events), "model/list not injected"
+        assert any(e["tag"] == "dynamic_model_switch_verified" for e in events), "mid-session model switch did not apply"
+        time.sleep(1.5)
+        tm("send-keys", "M-s")
+        time.sleep(1.0)
+        p_done = capture("done")
+        assert "Roster · 3 members, 3 waiting" in p_done, f"Expected 3/3 native waiting:\n{p_done}"
+        assert "gpt-6.2-sol (low)" in p_done and "○ waiting" in p_done, f"Expected switched model in Roster:\n{p_done}"
+        note("bare_dynamic_switch_roster_ok")
+    elif opt.mode == "kill":
         assert kill_triggered.wait(20), "kill was not triggered"
         time.sleep(2.5)
         rows = trace_rows()
@@ -485,10 +556,22 @@ try:
 
     # Verify zero project directory mutation (even with --conflict!)
     assert snapshot(project) == before_project, "PROJECT DIRECTORY WAS MODIFIED!"
-    # Verify monitor file finalized to closed with 0600 permissions
-    assert (monitor.stat().st_mode & 0o777) == 0o600
-    mon_data = json.loads(monitor.read_text())
-    assert mon_data["state"] == "closed", f"monitor not closed: {mon_data}"
+    if opt.mode == "bare":
+        # Verify auto-spawned daemon exited cleanly & removed its socket directory after bare agy exited!
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            leftovers = [p for p in daemon_root.iterdir() if p.name != "by-cid"] if daemon_root.exists() else []
+            if not leftovers:
+                break
+            time.sleep(0.25)
+        leftovers = [p for p in daemon_root.iterdir() if p.name != "by-cid"] if daemon_root.exists() else []
+        assert not leftovers, f"Auto-daemon leaked after bare agy exited: {leftovers}"
+        note("auto_daemon_cleaned_up_ok")
+    else:
+        # Verify monitor file finalized to closed with 0600 permissions
+        assert (monitor.stat().st_mode & 0o777) == 0o600
+        mon_data = json.loads(monitor.read_text())
+        assert mon_data["state"] == "closed", f"monitor not closed: {mon_data}"
 
     print(f"PASS mode={opt.mode} conflict={opt.conflict} relay_calls={relay_calls}", flush=True)
 finally:
