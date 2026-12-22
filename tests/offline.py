@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -269,17 +270,16 @@ def handle_codex_responses(d):
             return sse_codex_done(i)
         return sse_codex_tool(i, "swarm_wait", {"since": 3, "mentions_only": True})
     if opt.retry_relay:
-        # The coordinator's retry mention may wake this turn before the PONG.
-        if i == 3:
-            return sse_codex_tool(i, "read_board", {"since": 2})
-        if i == 4 and f"@codex PONG {ping_num + 7}" not in last:
-            assert "retry the unsent post" in last
+        # A mid-turn steer can trigger another model request before the
+        # previous read_board has produced output. Check the actual receipt.
+        pong = f"@codex PONG {ping_num + 7}"
+        if "retry the unsent post" in last and pong in last:
+            codex_done.set()
+            return sse_codex_done(i)
+        assert i < 9, f"missing retry or PONG in board read: {last}"
+        if "retry the unsent post" in last and pong not in all_inp:
             return sse_codex_tool(i, "swarm_wait", {"since": 4, "mentions_only": True})
-        if i == 5:
-            return sse_codex_tool(i, "read_board", {"since": 4})
-        assert f"@codex PONG {ping_num + 7}" in all_inp, "missing PONG after retry"
-        codex_done.set()
-        return sse_codex_done(i)
+        return sse_codex_tool(i, "read_board", {"since": 2})
     if i == 3:
         return sse_codex_tool(i, "read_board", {"since": 3})
     if opt.mode == "repeat":
@@ -468,6 +468,7 @@ class StubServer(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError):
             pass  # A stopped/aborted turn can close its HTTP stream.
         except Exception as exc:
+            traceback.print_exc()
             stub_errors.append(repr(exc))
             self.send_error(400, "offline model assertion failed")
     def serve_model(self):
@@ -761,6 +762,8 @@ try:
         assert codex_done.wait(25), f"codex did not finish:\n{capture('fail_done')}"
         if opt.retry_relay:
             assert retry_sent.is_set() and board.read_text().count(f"PING {ping_num}") == 1
+            replies = [json.loads(line) for line in board.read_text().splitlines()]
+            assert sum(m["agent"] == "gemini" and m["text"] == f"@codex PONG {ping_num + 7}" for m in replies) == 1
         time.sleep(2.0)
         p_done = capture("done")
         if "Roster ·" not in p_done:

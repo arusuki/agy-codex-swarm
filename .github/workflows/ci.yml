@@ -49,9 +49,10 @@ jobs:
           go vet ./...
 
       - name: Install pinned test CLIs
-        run: |
-          command -v tmux || brew install tmux
-          bash .github/install-test-clis.sh
+        run: bash .github/install-test-clis.sh
+
+      - name: Install tmux
+        run: bash .github/install-tmux.sh
 
       - name: Run Go tests including native swarm contracts
         run: |
