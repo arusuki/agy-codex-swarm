@@ -1,5 +1,7 @@
 # agy-codex-swarm
 
+[![CI](https://github.com/arusuki/agy-codex-swarm/actions/workflows/ci.yml/badge.svg)](https://github.com/arusuki/agy-codex-swarm/actions/workflows/ci.yml)
+
 在**正常的原生 `agy /swarm`** 中无缝加入 Codex CLI 成员——**直接开 `agy`，敲 `/swarm xxx` 就行**。
 
 - **原生会话**。安装一次后直接启动 agy。首次添加成员（包括 Gemini）、查询模型或恢复已有团队时启动守护进程。父 agy 退出后自动清理进程和套接字。
@@ -8,7 +10,25 @@
 
 ## 快速开始（推荐：正常 `agy` 直接用 `/swarm`）
 
-需要 macOS、Go 1.25+、已登录的 `agy` CLI 与 `codex` CLI。
+需要 macOS 和已登录的 `agy` CLI 与 `codex` CLI。可从 [GitHub Releases](https://github.com/arusuki/agy-codex-swarm/releases/latest) 下载 Apple Silicon（`arm64`）或 Intel（`amd64`）压缩包和 `SHA256SUMS`。将两个文件放在同一目录，校验后解压并安装。Hook 会记录程序的绝对路径，请保留安装位置。
+
+```sh
+(
+  set -e
+  case "$(uname -m)" in
+    arm64) arch=arm64 ;;
+    x86_64) arch=amd64 ;;
+    *) exit 1 ;;
+  esac
+  archive="agy-codex-swarm-darwin-$arch.tar.gz"
+  grep -F "  $archive" SHA256SUMS | shasum -a 256 -c -
+  mkdir -p "$HOME/.local/bin"
+  tar -xzf "$archive" -C "$HOME/.local/bin" agy-codex-swarm
+  "$HOME/.local/bin/agy-codex-swarm" install
+)
+```
+
+也可以用 Go 1.25+ 从源码构建。
 
 ```sh
 go build -o bin/agy-codex-swarm .
@@ -30,7 +50,7 @@ agy
 - `/swarm 让 codex-arch 用 gpt-6.3-astra:high 做设计，codex-test 用 gpt-6.2-sol 写测试`
 - 中途想换模型或移除成员，直接让 Coordinator 用原生 `swarm(action="model", name="codex", model="...")` 或 `swarm(action="kill", name="codex")`。
 
-以下命令分别查看状态和卸载。
+以下命令分别查看状态和卸载。若使用预编译包，请将 `./bin/` 换成 `~/.local/bin/`。
 
 ```sh
 ./bin/agy-codex-swarm status
@@ -72,32 +92,13 @@ agy
 
 端到端用例还需要 Python 3 和 tmux。脚本使用临时 HOME、真实 CLI 和本机回环模型桩。工作区用例会在临时 Git 仓库运行 Codex 沙箱命令，需要系统允许启动该沙箱。
 
-以下命令运行 Go 测试（含两个原生契约测试）和全部 22 个端到端场景。`resume` 在同一会话内继续下一回合，`restart` 退出并重新启动 agy，`nested` 由 Gemini 首次添加 Codex 助手。
+GitHub Actions 在 Apple Silicon 和 Intel Mac 上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 22 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。通过验收的二进制会打包为工作流构件。
 
 ```sh
-(
-  set -e
-  go vet ./...
-  agy_bin="$(command -v agy)"
-  AGY_OFFLINE_BIN="$agy_bin" go test -race -count=1 ./...
-  go build -o bin/agy-codex-swarm .
-  run_swarm_case() {
-    python3 -B tests/offline.py bin/agy-codex-swarm "$agy_bin" --mode "$@"
-  }
-  for mode in bare normal repeat steer kill resume tokens limit restart group-kill
-  do
-    run_swarm_case "$mode"
-  done
-  run_swarm_case bare --switch-wait
-  run_swarm_case bare --inherit
-  run_swarm_case bare --default-effort
-  run_swarm_case bare --switch-wait --default-effort
-  run_swarm_case normal --retry-relay
-  run_swarm_case normal --conflict
-  for workspace in inherit branch share
-  do
-    run_swarm_case builtin --workspace "$workspace"
-    run_swarm_case nested --workspace "$workspace"
-  done
-)
+go vet ./...
+AGY_OFFLINE_BIN="$(command -v agy)" go test -race -count=1 ./...
+go build -trimpath -ldflags="-s -w" -o bin/agy-codex-swarm .
+bash tests/e2e.sh bin/agy-codex-swarm
 ```
+
+单独复现一个场景时可使用 `python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode restart`。`resume` 在同一会话内继续下一回合，`restart` 退出并重新启动 agy，`nested` 由 Gemini 首次添加 Codex 助手。其余参数组合见 [tests/e2e.sh](tests/e2e.sh)。

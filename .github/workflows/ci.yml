@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Check formatting and vet
+        run: |
+          test "$(go env GOARCH)" = "${{ matrix.arch }}"
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: Install pinned test CLIs
+        run: |
+          command -v tmux || brew install tmux
+          bash .github/install-test-clis.sh
+
+      - name: Run Go tests including native swarm contracts
+        run: |
+          agy_bin=$(command -v agy)
+          AGY_OFFLINE_BIN="$agy_bin" go test -race -count=1 -timeout=5m -v ./...
+
+      - name: Build release binary
+        run: |
+          go build -trimpath -ldflags="-s -w" -o bin/agy-codex-swarm .
+          bin/agy-codex-swarm --help
+
+      - name: Run offline acceptance suite
+        run: bash tests/e2e.sh bin/agy-codex-swarm
+
+      - name: Package tested binary
+        run: |
+          archive="agy-codex-swarm-darwin-${{ matrix.arch }}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" README.md -C bin agy-codex-swarm
+          shasum -a 256 "$archive"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: darwin-${{ matrix.arch }}
+          path: agy-codex-swarm-darwin-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
