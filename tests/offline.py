@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""End-to-end offline acceptance test for agy-codex-swarm with real agy, real Codex App Server, and tmux Alt+S UI."""
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("bundle", type=Path)
+parser.add_argument("agy", type=Path)
+parser.add_argument(
+    "--mode",
+    choices=["normal", "repeat", "resume", "steer", "builtin", "kill", "tokens", "limit"],
+    default="normal",
+)
+parser.add_argument("--conflict", action="store_true", help="Pre-populate project/.agents to verify zero mutation")
+opt = parser.parse_args()
+
+binary = opt.bundle.resolve(strict=True)
+agy_bin = opt.agy.resolve(strict=True)
+codex_bin = Path(shutil.which("codex")).resolve()
+
+root = Path(tempfile.mkdtemp(prefix=f"agycx-e2e-{opt.mode}-", dir="/private/tmp")).resolve()
+print(f"E2E_ROOT={root} mode={opt.mode} conflict={opt.conflict}", flush=True)
+
+home = root / "home"
+cxhome = home / ".codex"
+cli = home / ".gemini/antigravity-cli"
+project = root / "project dir"
+tmp = root / "tmp"
+for d in [home, cxhome, cli, project, tmp]:
+    d.mkdir(parents=True, exist_ok=True)
+
+if opt.conflict:
+    (project / ".agents").mkdir()
+    (project / ".agents/hooks.json").write_text("{ }\n")
+    (project / ".agents/mcp_config.json").write_text("{ }\n")
+
+nonce = secrets.token_hex(12)
+if opt.mode == "builtin":
+    (project / "fixture.txt").write_text(nonce + "\n")
+
+def snapshot(p: Path):
+    return {str(f.relative_to(p)): f.read_bytes() for f in p.rglob("*") if f.is_file()}
+
+before_project = snapshot(project)
+task_marker = "TASK_" + secrets.token_hex(4)
+ping_num = secrets.randbelow(50) + 20
+
+lock = threading.RLock()
+codex_gen = 0
+coord_step = 0
+gemini_step = 0
+relay_calls = 0
+events = []
+codex_in_turn1 = threading.Event()
+allow_codex_finish1 = threading.Event()
+gemini_replied_r1 = threading.Event()
+steer_sent = threading.Event()
+codex_done = threading.Event()
+kill_triggered = threading.Event()
+
+def note(tag, **kw):
+    with lock:
+        row = {"tag": tag, **kw}
+        events.append(row)
+        print(f"[E2E] {json.dumps(row)[:220]}", flush=True)
+
+def sse_codex_done(i, tokens=45):
+    e = {
+        "id": f"resp_done_{i}",
+        "object": "response",
+        "status": "completed",
+        "output": [],
+        "usage": {"input_tokens": tokens - 5, "output_tokens": 5, "total_tokens": tokens},
+    }
+    return ("event: response.completed\ndata: " + json.dumps({"type": "response.completed", "response": e}) + "\n\n").encode()
+
+def sse_codex_tool(i, op, arguments, tokens=45):
+    item = {
+        "type": "function_call",
+        "id": f"fc_{i}",
+        "name": op,
+        "arguments": json.dumps(arguments),
+        "call_id": f"call_{i}",
+        "status": "completed",
+    }
+    resp = {
+        "id": f"resp_tc_{i}",
+        "object": "response",
+        "model": "gpt-5.4",
+        "status": "completed",
+        "output": [item],
+        "usage": {"input_tokens": tokens - 5, "output_tokens": 5, "total_tokens": tokens},
+    }
+    seq = [
+        {"type": "response.created", "response": dict(resp, status="in_progress", output=[])},
+        {"type": "response.output_item.added", "output_index": 0, "item": dict(item, status="in_progress", arguments="")},
+        {"type": "response.function_call_arguments.delta", "item_id": item["id"], "output_index": 0, "delta": item["arguments"]},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": resp},
+    ]
+    return "".join(
+        f"event: {x['type']}\ndata: {json.dumps(dict(x, sequence_number=j))}\n\n"
+        for j, x in enumerate(seq)
+    ).encode()
+
+def handle_codex_responses(d):
+    global codex_gen
+    with lock:
+        i = codex_gen
+        codex_gen += 1
+    outputs = [v for v in d.get("input", []) if isinstance(v, dict) and v.get("type") == "function_call_output"]
+    last = json.dumps(outputs[-1:])
+    all_inp = json.dumps(d.get("input", []))
+    note("codex_llm", gen=i, outputs=len(outputs))
+
+    if opt.mode == "builtin":
+        if i == 0:
+            assert nonce not in all_inp
+            return sse_codex_tool(90, "exec_command", {"cmd": "cat fixture.txt", "login": False})
+        if i == 1:
+            assert nonce in last, f"exec_command did not read fixture: {last}"
+            return sse_codex_tool(91, "read_board", {"since": 0})
+        if i == 2:
+            return sse_codex_tool(92, "post_message", {"text": f"@gemini NONCE {nonce}"})
+        codex_done.set()
+        return sse_codex_done(i)
+
+    if opt.mode == "steer":
+        if i == 0:
+            codex_in_turn1.set()
+            return sse_codex_tool(i, "read_board", {"since": 0})
+        if i == 1:
+            # Hold inside model response until Gemini posts @codex mid-turn steer!
+            assert steer_sent.wait(15), "steer message was never sent"
+            time.sleep(0.8)
+            return sse_codex_tool(i, "post_message", {"text": f"@gemini STEER_ACK {ping_num}"})
+        if i == 2:
+            assert "URGENT_STEER" in all_inp, f"Codex never received mid-turn steer: {all_inp[:500]}"
+            note("steer_confirmed")
+            codex_done.set()
+            return sse_codex_done(i)
+        codex_done.set()
+        return sse_codex_done(i)
+
+    if i == 0:
+        codex_in_turn1.set()
+        return sse_codex_tool(i, "read_board", {"since": 0})
+    if i == 1:
+        assert task_marker in last, f"Codex did not see task brief in read_board: {last}"
+        allow_codex_finish1.wait(15)
+        return sse_codex_tool(i, "post_message", {"text": f"@gemini PING {ping_num}"})
+    if i == 2:
+        if opt.mode in ("resume", "kill"):
+            return sse_codex_done(i)
+        return sse_codex_tool(i, "swarm_wait", {"since": 3, "mentions_only": True})
+    if i == 3:
+        return sse_codex_tool(i, "read_board", {"since": 3})
+    if opt.mode == "repeat":
+        if i == 4:
+            assert f"@codex PONG {ping_num + 7}" in last, f"missing round 1 pong: {last}"
+            return sse_codex_tool(i, "post_message", {"text": f"@gemini PING {ping_num + 1}"})
+        if i == 5:
+            return sse_codex_tool(i, "swarm_wait", {"since": 5, "mentions_only": True})
+        if i == 6:
+            return sse_codex_tool(i, "read_board", {"since": 5})
+        if i == 7:
+            assert f"@codex PONG {ping_num + 8}" in last, f"missing round 2 pong: {last}"
+            codex_done.set()
+            return sse_codex_done(i)
+    if i == 4:
+        assert f"@codex PONG {ping_num + 7}" in last, f"missing pong: {last}"
+        codex_done.set()
+        return sse_codex_done(i)
+    codex_done.set()
+    return sse_codex_done(i)
+
+def handle_gemini_req(body: bytes):
+    global coord_step, gemini_step, relay_calls
+    req = json.loads(body)
+    tools = [d["name"] for g in req.get("tools", []) for d in g.get("functionDeclarations", [])]
+    raw_txt = body.decode(errors="ignore")
+
+    if not tools:
+        return {"text": "E2E Swarm"}
+
+    # Codex relay turns (injected by orchestrator)
+    if "[SWARM_BRIDGE_RELAY]" in raw_txt:
+        with lock:
+            relay_calls += 1
+            rc = relay_calls
+        note("codex_relay", count=rc)
+        return {"functionCall": {"name": "post_message", "args": {"text": "relay"}}}
+    if "[SWARM_BRIDGE_PARK]" in raw_txt:
+        with lock:
+            relay_calls += 1
+            rc = relay_calls
+        note("codex_park", count=rc)
+        return {"text": "OK"}
+
+    # Coordinator (has invoke_subagent)
+    if "invoke_subagent" in tools:
+        with lock:
+            step = coord_step
+            coord_step += 1
+        note("coord_llm", step=step)
+        if step == 0:
+            return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "gemini", "brief": "Collaborate with @codex on the board."}}}
+        if step == 1:
+            return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "brief": task_marker}}}
+        if opt.mode == "kill" and step == 2:
+            # Wait for round 1 exchange then kill codex natively!
+            gemini_replied_r1.wait(15)
+            time.sleep(0.5)
+            kill_triggered.set()
+            return {"functionCall": {"name": "swarm", "args": {"action": "kill", "name": "codex"}}}
+        return {"text": "Coordinator monitoring swarm."}
+
+    # Native Gemini Worker!
+    with lock:
+        gstep = gemini_step
+        gemini_step += 1
+    note("gemini_llm", step=gstep)
+
+    if opt.mode == "steer":
+        if gstep == 0:
+            # Wait until Codex is mid-turn, then post @codex URGENT_STEER!
+            codex_in_turn1.wait(15)
+            time.sleep(0.6)
+            steer_sent.set()
+            return {"functionCall": {"name": "post_message", "args": {"text": "@codex URGENT_STEER please include ack"}}}
+        if gstep == 1:
+            return {"functionCall": {"name": "swarm_wait", "args": {"since": 3, "mentions_only": True}}}
+        if gstep == 2:
+            return {"functionCall": {"name": "read_board", "args": {"since": 3}}}
+        return {"text": "Gemini steer verified."}
+
+    if opt.mode == "builtin":
+        if gstep == 0:
+            return {"functionCall": {"name": "swarm_wait", "args": {"since": 2, "mentions_only": True}}}
+        if gstep == 1:
+            return {"functionCall": {"name": "read_board", "args": {"since": 2}}}
+        if gstep == 2:
+            assert f"NONCE {nonce}" in raw_txt, "Gemini did not receive fixture nonce from Codex"
+            note("builtin_verified")
+            return {"text": "Nonce verified."}
+        return {"text": "Done."}
+
+    if gstep == 0:
+        return {"functionCall": {"name": "swarm_wait", "args": {"since": 2, "mentions_only": True}}}
+    if gstep == 1:
+        return {"functionCall": {"name": "read_board", "args": {"since": 2}}}
+    if gstep == 2:
+        assert f"PING {ping_num}" in raw_txt, f"Gemini did not see PING {ping_num}"
+        gemini_replied_r1.set()
+        if opt.mode == "kill":
+            return {"text": "Received round 1 before kill."}
+        return {"functionCall": {"name": "post_message", "args": {"text": f"@codex PONG {ping_num + 7}"}}}
+    if gstep == 3:
+        return {"functionCall": {"name": "swarm_wait", "args": {"since": 4, "mentions_only": True}}}
+    if opt.mode == "repeat":
+        if gstep == 4:
+            return {"functionCall": {"name": "read_board", "args": {"since": 4}}}
+        if gstep == 5:
+            assert f"PING {ping_num + 1}" in raw_txt, f"Gemini did not see round 2 PING {ping_num + 1}"
+            return {"functionCall": {"name": "post_message", "args": {"text": f"@codex PONG {ping_num + 8}"}}}
+        if gstep == 6:
+            return {"functionCall": {"name": "swarm_wait", "args": {"since": 6, "mentions_only": True}}}
+    return {"text": "Gemini finished."}
+
+class StubServer(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"models":[]}')
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path.startswith("/v1/responses"):
+            payload = handle_codex_responses(json.loads(body))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if "countTokens" in self.path:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"totalTokens": 12}')
+            return
+        part = handle_gemini_req(body)
+        out = json.dumps({"candidates": [{"index": 0, "content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}]})
+        self.send_response(200)
+        if "streamGenerateContent" in self.path:
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(("data: " + out + "\n\n").encode())
+        else:
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(out.encode())
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), StubServer)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+addr = f"127.0.0.1:{srv.server_port}"
+url = f"http://{addr}"
+
+(cli / "settings.json").write_text(json.dumps({
+    "modelProvider": "gemini",
+    "customModelsConfig": {
+        "customModels": {
+            "e2e-front": {"modelName": f"gemini-api://{addr}/models/e2e-front", "label": "Local UI"}
+        }
+    }
+}))
+(cxhome / "config.toml").write_text(f'''
+model = "gpt-5.4"
+model_provider = "offline"
+[model_providers.offline]
+name = "Local"
+base_url = "{url}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+''')
+
+trace = root / "trace.jsonl"
+monitor = root / "monitor.json"
+
+argv = [
+    str(binary),
+    "--project", str(project),
+    "--agy", str(agy_bin),
+    "--codex", str(codex_bin),
+    "--model", "Local UI",
+    "--codex-model", "gpt-5.4",
+    "--timeout", "60s",
+    "--monitor-file", str(monitor),
+    "--trace", str(trace),
+]
+if opt.mode == "resume":
+    argv += ["--max-turns", "2"]
+elif opt.mode == "tokens":
+    argv += ["--max-codex-tokens", "40"]
+elif opt.mode == "limit":
+    argv += ["--max-tools", "1"]
+argv.append(task_marker)
+
+env = {
+    "PATH": os.environ["PATH"],
+    "HOME": str(home),
+    "CODEX_HOME": str(cxhome),
+    "TMPDIR": str(tmp),
+    "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+    "LANG": "en_US.UTF-8",
+    "TERM": "xterm-256color",
+    "GEMINI_API_KEY": "e2e-secret",
+    "GOOGLE_GEMINI_BASE_URL": url,
+    "NO_PROXY": "127.0.0.1,localhost",
+    "BROWSER": "/usr/bin/false",
+}
+
+tc = ["tmux", "-f", "/dev/null", "-S", str(root / "tmux.sock")]
+def tm(*a):
+    return subprocess.run(tc + list(a), env=env, cwd=project, capture_output=True, text=True, timeout=5).stdout
+
+def trace_rows():
+    if not trace.exists():
+        return []
+    return [json.loads(line) for line in trace.read_text().splitlines() if line.strip().startswith("{")]
+
+def capture(name):
+    p = tm("capture-pane", "-p")
+    (root / f"{name}.txt").write_text(p)
+    return p
+
+import shlex
+runner = root / "run.sh"
+runner.write_text(f"#!/bin/sh\n{' '.join(shlex.quote(a) for a in argv)}\necho $? > {shlex.quote(str(root / 'exit'))}\n")
+runner.chmod(0o700)
+tm("new-session", "-d", "-x", "130", "-y", "38", str(runner))
+
+try:
+    # Dismiss onboarding wizard
+    for _ in range(30):
+        time.sleep(0.3)
+        p = tm("capture-pane", "-p")
+        if "Choose your color scheme" in p:
+            tm("send-keys", "Enter")
+        elif "Interactions data" in p:
+            if "[x]" in p:
+                tm("send-keys", "Enter")
+                time.sleep(0.2)
+            tm("send-keys", "Down")
+            time.sleep(0.15)
+            tm("send-keys", "Right")
+            time.sleep(0.15)
+            tm("send-keys", "Enter")
+            break
+        elif codex_in_turn1.is_set():
+            break
+
+    if opt.mode in ("normal", "repeat", "resume", "kill"):
+        assert codex_in_turn1.wait(20), f"Codex never entered turn 1; pane:\n{capture('fail_t1')}"
+        time.sleep(1.0)
+        tm("send-keys", "M-s")
+        time.sleep(1.0)
+        p_work = capture("working")
+        assert "🐝 codex" in p_work and "● working" in p_work, f"Expected native ● working for codex:\n{p_work}"
+        assert "unknown (external)" not in p_work, f"Unexpected external fallback:\n{p_work}"
+        note("roster_working_ok")
+        allow_codex_finish1.set()
+    else:
+        allow_codex_finish1.set()
+
+    if opt.mode == "kill":
+        assert kill_triggered.wait(20), "kill was not triggered"
+        time.sleep(2.5)
+        rows = trace_rows()
+        assert any(r.get("event") == "codex_stopped" for r in rows), f"missing codex_stopped after kill: {rows}"
+        p_kill = capture("killed")
+        note("kill_verified")
+    elif opt.mode in ("tokens", "limit"):
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if any(r.get("event") == "codex_stopped" for r in trace_rows()):
+                break
+            time.sleep(0.25)
+        rows = trace_rows()
+        assert any(r.get("event") == "codex_stopped" for r in rows), f"budget did not stop codex: {rows}"
+        # Front agy MUST remain alive after Codex budget stop!
+        assert not (root / "exit").exists(), "front agy was unexpectedly killed on Codex budget stop!"
+        note("graceful_budget_stop_ok")
+    elif opt.mode == "builtin":
+        deadline = time.time() + 20
+        while time.time() < deadline and not any(e["tag"] == "builtin_verified" for e in events):
+            time.sleep(0.2)
+        assert any(e["tag"] == "builtin_verified" for e in events), f"builtin verification failed:\n{capture('fail_builtin')}"
+    elif opt.mode == "steer":
+        assert codex_done.wait(20), f"steer mode did not complete:\n{capture('fail_steer')}"
+        assert any(e["tag"] == "steer_confirmed" for e in events), "steer was not observed by Codex"
+        assert any(r.get("event") == "codex_steered" for r in trace_rows()), "missing codex_steered in trace"
+    else:
+        assert codex_done.wait(25), f"codex did not finish:\n{capture('fail_done')}"
+        time.sleep(2.0)
+        p_done = capture("done")
+        if "Roster ·" not in p_done:
+            tm("send-keys", "M-s")
+            time.sleep(0.9)
+            p_done = capture("done")
+        assert "Roster · 3 members, 3 waiting" in p_done, f"Expected 3/3 native waiting:\n{p_done}"
+        assert "gpt-5.4" in p_done and "○ waiting" in p_done, f"Expected codex gpt-5.4 ○ waiting:\n{p_done}"
+        assert "unknown (external)" not in p_done, f"Unexpected unknown (external):\n{p_done}"
+        if opt.mode == "resume":
+            assert "[stopped] gpt-5.4" in p_done, f"Expected [stopped] gpt-5.4 after max-turns:\n{p_done}"
+            assert any(r.get("event") == "codex_turn_limit" for r in trace_rows()), "missing codex_turn_limit"
+        note("roster_3_of_3_waiting_ok")
+
+    # Exit cleanly via /exit
+    if "Roster ·" in tm("capture-pane", "-p"):
+        tm("send-keys", "q")
+        time.sleep(0.3)
+    tm("send-keys", "Escape")
+    time.sleep(0.15)
+    tm("send-keys", "C-u")
+    tm("send-keys", "-l", "/exit")
+    tm("send-keys", "Enter")
+    deadline = time.time() + 10
+    while time.time() < deadline and not (root / "exit").exists():
+        time.sleep(0.2)
+    assert (root / "exit").exists(), "agy-codex-swarm did not exit cleanly on /exit"
+    assert (root / "exit").read_text().strip() == "0", f"non-zero exit: {(root / 'exit').read_text()}"
+
+    # Verify zero project directory mutation (even with --conflict!)
+    assert snapshot(project) == before_project, "PROJECT DIRECTORY WAS MODIFIED!"
+    # Verify monitor file finalized to closed with 0600 permissions
+    assert (monitor.stat().st_mode & 0o777) == 0o600
+    mon_data = json.loads(monitor.read_text())
+    assert mon_data["state"] == "closed", f"monitor not closed: {mon_data}"
+
+    print(f"PASS mode={opt.mode} conflict={opt.conflict} relay_calls={relay_calls}", flush=True)
+finally:
+    tm("kill-server")
+    srv.shutdown()
+    shutil.rmtree(root, ignore_errors=True)

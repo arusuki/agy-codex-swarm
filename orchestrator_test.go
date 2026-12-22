@@ -1,0 +1,261 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testCoordID = "11111111-1111-4111-8111-111111111111"
+	testCodexID = "22222222-2222-4222-8222-222222222222"
+	testGemID   = "33333333-3333-4333-8333-333333333333"
+)
+
+func setupOrchestrator(t *testing.T, opts options) (*Orchestrator, string) {
+	t.Helper()
+	brain := t.TempDir()
+	swarmDir := filepath.Join(brain, testCoordID, ".system_generated", "swarm")
+	if err := os.MkdirAll(swarmDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	members := obj{"title": "Test", "members": obj{
+		"coordinator": obj{"conversation_id": testCoordID, "role": "coordinator", "phase": "RUNNING", "last_read_seq": 1},
+		"codex":       obj{"conversation_id": testCodexID, "role": "worker", "phase": "RUNNING", "last_read_seq": 1},
+		"gemini":      obj{"conversation_id": testGemID, "role": "worker", "phase": "RUNNING", "last_read_seq": 1},
+	}}
+	if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(jsonString(members)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(swarmDir, "board.jsonl"), []byte(`{"seq":1,"agent":"coordinator","text":"@codex go","time":"2026-12-22 09:00:00","kind":"brief"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { cancel(nil) })
+	if opts.stallAfter == 0 {
+		opts.stallAfter = time.Minute
+	}
+	if opts.codexModel == "" {
+		opts.codexModel = "gpt-5.4"
+	}
+	o := NewOrchestrator(ctx, cancel, opts, brain, nil)
+	o.HandleHook(ctx, HookEvent{Event: "SessionStart", ConversationID: testCoordID, ArtifactDir: filepath.Join(brain, testCoordID)})
+	return o, swarmDir
+}
+
+func TestNativePreToolUsePassthroughAndRelayModelOverwrite(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{relayModel: "flash_lite"})
+
+	// Arbitrary non-swarm tools MUST return empty passthrough (hasBody=false).
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testGemID}
+	ev.ToolCall.Name = "run_command"
+	ev.ToolCall.Args = obj{"CommandLine": "ls"}
+	if resp, has := o.HandleHook(t.Context(), ev); has || resp != nil {
+		t.Fatalf("non-swarm PreToolUse must passthrough, got %v %v", resp, has)
+	}
+
+	// swarm(add, name="codex") gets --relay-model overwrite; gemini does not.
+	addCodex := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	addCodex.ToolCall.Name = "swarm"
+	addCodex.ToolCall.Args = obj{"action": "add", "name": "codex", "brief": "work"}
+	resp, has := o.HandleHook(t.Context(), addCodex)
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "flash_lite" {
+		t.Fatalf("expected relay-model overwrite for codex, got %v %v", resp, has)
+	}
+
+	addGem := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	addGem.ToolCall.Name = "swarm"
+	addGem.ToolCall.Args = obj{"action": "add", "name": "gemini", "brief": "work"}
+	if resp, has := o.HandleHook(t.Context(), addGem); has || resp != nil {
+		t.Fatalf("gemini add should passthrough, got %v %v", resp, has)
+	}
+}
+
+func TestCodexRelayMultiPostAndDisobeyFallback(t *testing.T) {
+	o, swarmDir := setupOrchestrator(t, options{maxTurns: 4, maxTools: 20})
+	slot := o.getOrCreateCodexSlot("codex")
+
+	// Simulate Codex turn queued 2 messages.
+	slot.mu.Lock()
+	slot.phase = phaseRelaying
+	slot.outbox = []string{"@gemini msg 1", "@gemini msg 2"}
+	slot.coveredSeq = 1
+	slot.mu.Unlock()
+
+	// PreToolUse denies non-post_message tools during relay.
+	bad := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	bad.ToolCall.Name = "run_command"
+	resp, has := o.HandleHook(t.Context(), bad)
+	if !has || resp["decision"] != "deny" {
+		t.Fatalf("expected deny on run_command during relay, got %v", resp)
+	}
+
+	// Post 1: PreToolUse overwrites text verbatim!
+	postEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	postEv.ToolCall.Name = "post_message"
+	postEv.ToolCall.Args = obj{"text": "hallucinated"}
+	resp, has = o.HandleHook(t.Context(), postEv)
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["text"] != "@gemini msg 1" {
+		t.Fatalf("expected verbatim overwrite for msg 1, got %v", resp)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: postEv.ToolCall})
+
+	// PostInvocation after post 1 does NOT terminate because msg 2 is still queued.
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected continuation for msg 2, got %v %v", resp, has)
+	}
+
+	// Next PreInvocation stays in relay mode (does NOT launch Codex) and prompts for msg 2.
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_RELAY") {
+		t.Fatalf("expected relay prompt for msg 2, got %v", resp)
+	}
+
+	// Simulate relay LLM disobeying 3 times -> 2 force_continue retries, then AppendFallback + terminate!
+	for attempt := 1; attempt <= 2; attempt++ {
+		resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+		if !has || resp["terminationBehavior"] != "force_continue" {
+			t.Fatalf("attempt %d: expected force_continue, got %v", attempt, resp)
+		}
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "terminate" {
+		t.Fatalf("attempt 3: expected fallback terminate, got %v", resp)
+	}
+	rawBoard, err := os.ReadFile(filepath.Join(swarmDir, "board.jsonl"))
+	if err != nil || !strings.Contains(string(rawBoard), "@gemini msg 2") {
+		t.Fatalf("fallback did not append msg 2 to board.jsonl: %v %s", err, string(rawBoard))
+	}
+}
+
+func TestHookServerAuthAndZeroBytePassthrough(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "agy-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "front.sock")
+	keyFile := filepath.Join(dir, "hook.key")
+	key := randHex(16)
+	sessionID := "sess-123"
+	if err := writePrivateFile(keyFile, []byte(key+"\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := startHookServer(sock, key, func(ctx context.Context, ev HookEvent) (obj, bool) {
+		if ev.Event == "PreToolUse" && ev.ToolCall.Name == "read_file" {
+			return nil, false // 204 passthrough!
+		}
+		return obj{"decision": "allow"}, true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Unrelated session env => 0 bytes without error.
+	t.Setenv(sessionEnvKey, "other-session")
+	var out bytes.Buffer
+	if err := runHookClient(sock, keyFile, sessionID, strings.NewReader(`{"hookEventName":"PreToolUse","toolCall":{"name":"post_message"}}`), &out); err != nil || out.Len() != 0 {
+		t.Fatalf("unrelated session wrote %q err=%v", out.String(), err)
+	}
+
+	// Matching session + passthrough tool => 0 bytes stdout (critical for agy 1.5.18!).
+	t.Setenv(sessionEnvKey, sessionID)
+	out.Reset()
+	if err := runHookClient(sock, keyFile, sessionID, strings.NewReader(`{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`), &out); err != nil || out.Len() != 0 {
+		t.Fatalf("passthrough expected 0 bytes, got %q err=%v", out.String(), err)
+	}
+
+	// Matching session + allowed tool => JSON response.
+	out.Reset()
+	if err := runHookClient(sock, keyFile, sessionID, strings.NewReader(`{"hookEventName":"PreToolUse","toolCall":{"name":"post_message"}}`), &out); err != nil || !strings.Contains(out.String(), `"allow"`) {
+		t.Fatalf("expected allow JSON, got %q err=%v", out.String(), err)
+	}
+
+	// Wrong key => rejected.
+	badKey := filepath.Join(dir, "bad.key")
+	_ = writePrivateFile(badKey, []byte("wrong\n"))
+	out.Reset()
+	if err := runHookClient(sock, badKey, sessionID, strings.NewReader(`{"hookEventName":"PreToolUse"}`), &out); err == nil {
+		t.Fatal("expected auth rejection with wrong key")
+	}
+}
+
+func TestGeminiOverlayPreservesUserConfigAndDoesNotTouchProject(t *testing.T) {
+	realHome := t.TempDir()
+	realCfg := filepath.Join(realHome, ".gemini", "config")
+	if err := os.MkdirAll(filepath.Join(realCfg, "skills", "user-skill"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	userHooksPath := filepath.Join(realCfg, "hooks.json")
+	userHooksContent := `{"user_ns":{"SessionStart":[]}}` + "\n"
+	if err := os.WriteFile(userHooksPath, []byte(userHooksContent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gemDir := filepath.Join(t.TempDir(), "gemini-overlay")
+	if err := buildGeminiOverlay(realHome, gemDir, obj{"SessionStart": []obj{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real user hooks.json must be byte-identical.
+	gotUser, err := os.ReadFile(userHooksPath)
+	if err != nil || string(gotUser) != userHooksContent {
+		t.Fatalf("real user hooks.json was modified: %q", string(gotUser))
+	}
+	// Overlay hooks.json must contain BOTH user_ns and agy-codex-swarm.
+	rawOverlay, err := os.ReadFile(filepath.Join(gemDir, "config", "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merged obj
+	if err := json.Unmarshal(rawOverlay, &merged); err != nil {
+		t.Fatal(err)
+	}
+	if merged["user_ns"] == nil || merged[hookNamespace] == nil {
+		t.Fatalf("merged hooks missing expected namespaces: %v", merged)
+	}
+	// Skill must be embedded and antigravity-cli must be symlinked.
+	if st, err := os.Lstat(filepath.Join(gemDir, "antigravity-cli")); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("antigravity-cli is not symlinked: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(gemDir, "config", "skills", "agy-codex-swarm", "SKILL.md")); err != nil {
+		t.Fatalf("embedded skill missing: %v", err)
+	}
+}
+
+func TestMonitorOwnershipAndTraceNoClobber(t *testing.T) {
+	monPath := filepath.Join(t.TempDir(), "status.json")
+	o, _ := setupOrchestrator(t, options{monitorFile: monPath, stallAfter: 10 * time.Millisecond})
+	if err := o.StartMonitorFile(); err != nil {
+		t.Fatal(err)
+	}
+	// Replacing monitor file externally stops future writes without clobbering replacement.
+	if err := os.Rename(monPath, monPath+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(monPath, []byte("foreign")); err != nil {
+		t.Fatal(err)
+	}
+	o.Close()
+	got, err := os.ReadFile(monPath)
+	if err != nil || string(got) != "foreign" {
+		t.Fatalf("monitor overwrote foreign file: %q err=%v", string(got), err)
+	}
+
+	// Existing trace file must not be clobbered.
+	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	if err := os.WriteFile(tracePath, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := launch(options{trace: tracePath}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected os.ErrExist for existing trace, got %v", err)
+	}
+}
