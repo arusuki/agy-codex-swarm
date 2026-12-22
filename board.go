@@ -532,62 +532,10 @@ func syncMemberOnce(dir, name, cid, modelLabel string, minLastReadSeq int64) err
 	return nil
 }
 
-// AppendFallback directly appends a message to board.jsonl using agy's exact
-// filestore record format. Only used as a safety fallback if the native
-// post_message relay fails after retries.
-func (s *BoardStore) AppendFallback(agent, text string) (BoardMessage, error) {
-	s.mu.RLock()
-	dir := s.dir
-	s.mu.RUnlock()
-	if dir == "" {
-		return BoardMessage{}, errors.New("board directory not bound")
-	}
-	if err := s.Refresh(); err != nil {
-		return BoardMessage{}, err
-	}
-	msg := BoardMessage{
-		Seq:       s.Head() + 1,
-		Agent:     agent,
-		Text:      text,
-		Time:      time.Now().Format(boardTimeLayout),
-		RequestID: newUUIDv4(),
-	}
-	line, err := json.Marshal(msg)
-	if err != nil {
-		return BoardMessage{}, err
-	}
-	line = append(line, '\n')
-
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return BoardMessage{}, err
-	}
-	defer root.Close()
-	f, err := root.OpenFile("board.jsonl", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		return BoardMessage{}, err
-	}
-	_, werr := f.Write(line)
-	cerr := f.Close()
-	if err := errors.Join(werr, cerr); err != nil {
-		return BoardMessage{}, err
-	}
-	_ = s.Refresh()
-	return msg, nil
-}
-
 func randHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-func newUUIDv4() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func toInt64(v any) (int64, bool) {

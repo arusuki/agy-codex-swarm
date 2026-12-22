@@ -121,7 +121,7 @@ func TestCodexRelayMultiPostAndDisobeyFallback(t *testing.T) {
 		t.Fatalf("expected relay prompt for msg 2, got %v", resp)
 	}
 
-	// Simulate relay LLM disobeying 3 times -> 2 force_continue retries, then AppendFallback + terminate!
+	// Simulate relay LLM disobeying 3 times -> 2 force_continue retries, then visibly retain the unsent backlog.
 	for attempt := 1; attempt <= 2; attempt++ {
 		resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
 		if !has || resp["terminationBehavior"] != "force_continue" {
@@ -133,8 +133,17 @@ func TestCodexRelayMultiPostAndDisobeyFallback(t *testing.T) {
 		t.Fatalf("attempt 3: expected fallback terminate, got %v", resp)
 	}
 	rawBoard, err := os.ReadFile(filepath.Join(swarmDir, "board.jsonl"))
-	if err != nil || !strings.Contains(string(rawBoard), "@gemini msg 2") {
-		t.Fatalf("fallback did not append msg 2 to board.jsonl: %v %s", err, string(rawBoard))
+	if err != nil || strings.Contains(string(rawBoard), "@gemini msg 2") || len(slot.outbox) != 1 || !slot.undelivered {
+		t.Fatalf("unconfirmed relay must stay queued: %v %s", err, string(rawBoard))
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	resp, _ = o.HandleHook(t.Context(), postEv)
+	if resp["overwrite"].(obj)["text"] != "@gemini msg 2" {
+		t.Fatal(resp)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: postEv.ToolCall})
+	if len(slot.outbox) != 0 {
+		t.Fatal("confirmed retry still pending")
 	}
 }
 
@@ -369,5 +378,323 @@ func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, configFileRel)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("config file not removed on uninstall: %v", err)
+	}
+}
+
+func TestCodexTwoStepRelayAndSwarmWaitPark(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{
+		codex:   makeMockCodexScript(t, "wait_resume"),
+		project: t.TempDir(),
+	})
+	defer o.Close()
+
+	// Round 1: PreInvocation runs Codex turn 1 -> queues "@gemini round 1" -> phaseRelaying.
+	resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID, InvocationNum: 0})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_RELAY") {
+		t.Fatalf("expected relay prompt after Codex turn 1, got %v %v", resp, has)
+	}
+	slot := o.getOrCreateCodexSlot("codex")
+	turnsBefore, _, _, _, _ := slot.client.Stats()
+	if turnsBefore != 1 {
+		t.Fatalf("expected 1 Codex turn, got %d", turnsBefore)
+	}
+
+	// Step 1 of two-step finish: post_message is overwritten verbatim and confirmed.
+	postEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	postEv.ToolCall.ID = "call-post-1"
+	postEv.ToolCall.Name = "post_message"
+	postEv.ToolCall.Args = obj{"text": "relay"}
+	resp, has = o.HandleHook(t.Context(), postEv)
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["text"] != "@gemini round 1" {
+		t.Fatalf("expected verbatim post overwrite, got %v %v", resp, has)
+	}
+	seedPost(t, o.board, "codex", "@gemini round 1")
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: postEv.ToolCall})
+
+	// PostInvocation after clearing outbox MUST NOT terminate on post_message;
+	// it must return passthrough and keep phaseParking for the swarm_wait step.
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID, InvocationNum: 0}); has || resp != nil {
+		t.Fatalf("expected passthrough into parking invocation, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	gotPhase := slot.phase
+	gotCovered := slot.coveredSeq
+	slot.mu.Unlock()
+	if gotPhase != phaseParking || gotCovered < 2 {
+		t.Fatalf("expected phaseParking with coveredSeq>=2, got phase=%v covered=%d", gotPhase, gotCovered)
+	}
+
+	// Step 2 of two-step finish: next PreInvocation stays in phaseParking, does NOT
+	// re-enter RunOrResumeTurn, and prompts for swarm_wait.
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID, InvocationNum: 1})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_PARK") || !strings.Contains(jsonString(resp), "swarm_wait") {
+		t.Fatalf("expected swarm_wait park prompt, got %v %v", resp, has)
+	}
+	if _, _, _, _, waiting := slot.client.Stats(); !waiting {
+		t.Fatal("parking PreInvocation unexpectedly resumed Codex before new mention")
+	}
+
+	// PreToolUse allows swarm_wait and overwrites since=coveredSeq, mentions_only=true.
+	waitEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	waitEv.ToolCall.ID = "call-wait-1"
+	waitEv.ToolCall.Name = "swarm_wait"
+	waitEv.ToolCall.Args = obj{"since": 0, "mentions_only": false}
+	resp, has = o.HandleHook(t.Context(), waitEv)
+	if !has || resp["decision"] != "allow" {
+		t.Fatalf("expected swarm_wait allow in phaseParking, got %v %v", resp, has)
+	}
+	ow := resp["overwrite"].(obj)
+	if ow["since"] != gotCovered || ow["mentions_only"] != true {
+		t.Fatalf("unexpected swarm_wait overwrite: %v (want since=%d mentions_only=true)", ow, gotCovered)
+	}
+
+	// PostToolUse(swarm_wait, error="") immediately advances phase to phaseIdle
+	// so even if PostInvocation never fires (or agy's Stop hook blocks on a new mention),
+	// the next PreInvocation will NOT skip RunOrResumeTurn.
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv.ToolCall})
+	slot.mu.Lock()
+	gotPhase = slot.phase
+	slot.mu.Unlock()
+	if gotPhase != phaseIdle {
+		t.Fatalf("expected phaseIdle after PostToolUse(swarm_wait), got %v", gotPhase)
+	}
+
+	// PostInvocation after swarm_wait returns passthrough (lets agy's native wait-check hook finalize).
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID, InvocationNum: 1}); has || resp != nil {
+		t.Fatalf("expected passthrough after swarm_wait, got %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "Stop", ConversationID: testCodexID, TerminationReason: "TERMINAL_CUSTOM_HOOK"})
+
+	// Round 2: new mention arrives -> next PreInvocation resumes Codex cleanly (0 outbox -> direct park).
+	seedPost(t, o.board, "gemini", "@codex round 2")
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID, InvocationNum: 0})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_PARK") {
+		t.Fatalf("expected direct park prompt after 0-outbox Codex resume, got %v %v", resp, has)
+	}
+	if _, _, _, activeTurn, waiting := slot.client.Stats(); activeTurn || waiting {
+		t.Fatalf("expected Codex turn 1 to have resumed and completed, got active=%v waiting=%v", activeTurn, waiting)
+	}
+
+	// Simulate PostToolUse(swarm_wait) WITHOUT PostInvocation -> still transitions to phaseIdle!
+	waitEv2 := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	waitEv2.ToolCall.ID = "call-wait-2"
+	waitEv2.ToolCall.Name = "swarm_wait"
+	if resp, has := o.HandleHook(t.Context(), waitEv2); !has || resp["decision"] != "allow" {
+		t.Fatalf("expected second swarm_wait allow, got %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv2.ToolCall})
+	slot.mu.Lock()
+	gotPhase = slot.phase
+	slot.mu.Unlock()
+	if gotPhase != phaseIdle {
+		t.Fatalf("expected phaseIdle after PostToolUse(swarm_wait) without PostInvocation, got %v", gotPhase)
+	}
+}
+
+func TestCodexParkTextOnlyDisobeyAndWaitErrorFallbacks(t *testing.T) {
+	// 1. Plain-text "OK" reply (0 tool calls) during phaseParking cleanly returns to phaseIdle via passthrough.
+	o, _ := setupOrchestrator(t, options{})
+	slot := o.getOrCreateCodexSlot("codex")
+	slot.mu.Lock()
+	slot.enterParkingLocked()
+	slot.coveredSeq = 3
+	slot.mu.Unlock()
+
+	resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_PARK") {
+		t.Fatalf("expected park prompt, got %v %v", resp, has)
+	}
+	// Model replies "OK" with no tool calls -> PostInvocation returns passthrough & phaseIdle.
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected passthrough on zero-tool park reply, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("expected phaseIdle after zero-tool park reply, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+
+	// 2. Denied tool during phaseParking retries with bounded cap instead of terminating on error step.
+	slot.mu.Lock()
+	slot.enterParkingLocked()
+	slot.coveredSeq = 4
+	slot.mu.Unlock()
+
+	badTool := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	badTool.ToolCall.ID = "bad-1"
+	badTool.ToolCall.Name = "read_board"
+
+	// Attempt 1: denied -> PostInvocation force_continue -> next PreInvocation asks for swarm_wait or OK.
+	if resp, has := o.HandleHook(t.Context(), badTool); !has || resp["decision"] != "deny" {
+		t.Fatalf("expected deny for read_board in phaseParking, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "force_continue" {
+		t.Fatalf("attempt 1 denied tool: expected force_continue, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_PARK") || !strings.Contains(jsonString(resp), "swarm_wait") {
+		t.Fatalf("attempt 1 retry prompt unexpected: %v %v", resp, has)
+	}
+
+	// Attempt 2: denied again -> PostInvocation force_continue -> next PreInvocation falls back to text-only OK.
+	if resp, has := o.HandleHook(t.Context(), badTool); !has || resp["decision"] != "deny" {
+		t.Fatalf("expected deny on attempt 2, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "force_continue" {
+		t.Fatalf("attempt 2 denied tool: expected force_continue, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "Reply with OK only") {
+		t.Fatalf("attempt 2 retry prompt should demand text-only OK, got %v %v", resp, has)
+	}
+
+	// Attempt 3: denied a third time -> bounded safety valve terminates and resets phaseIdle.
+	if resp, has := o.HandleHook(t.Context(), badTool); !has || resp["decision"] != "deny" {
+		t.Fatalf("expected deny on attempt 3, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "terminate" {
+		t.Fatalf("attempt 3 denied tool: expected bounded terminate, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("expected phaseIdle after bounded park terminate, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+
+	// 3. Failed swarm_wait (PostToolUse error != "") keeps phaseParking, retries with text-only OK, then parks cleanly.
+	slot.mu.Lock()
+	slot.enterParkingLocked()
+	slot.coveredSeq = 5
+	slot.mu.Unlock()
+
+	waitEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	waitEv.ToolCall.ID = "wait-err"
+	waitEv.ToolCall.Name = "swarm_wait"
+	if resp, has := o.HandleHook(t.Context(), waitEv); !has || resp["decision"] != "allow" {
+		t.Fatalf("expected swarm_wait allow, got %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv.ToolCall, Error: "board busy"})
+	slot.mu.Lock()
+	if slot.phase != phaseParking {
+		slot.mu.Unlock()
+		t.Fatalf("failed swarm_wait must stay in phaseParking until retry, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "force_continue" {
+		t.Fatalf("failed swarm_wait: expected force_continue, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "Reply with OK only") {
+		t.Fatalf("expected text-only OK fallback after swarm_wait error, got %v %v", resp, has)
+	}
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected passthrough after OK recovery, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("expected phaseIdle after OK recovery, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+}
+
+func TestCodexDuplicateSwarmWaitSerialParallelAndPartialFailure(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{})
+	slot := o.getOrCreateCodexSlot("codex")
+
+	// 1. Serial duplicate [swarm_wait(w1, ok), swarm_wait(w2, ok)]: w2 must also be allowed (no ERROR step).
+	slot.mu.Lock()
+	slot.enterParkingLocked()
+	slot.coveredSeq = 7
+	slot.mu.Unlock()
+
+	w1 := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	w1.ToolCall.ID = "w1"
+	w1.ToolCall.Name = "swarm_wait"
+	w2 := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	w2.ToolCall.ID = "w2"
+	w2.ToolCall.Name = "swarm_wait"
+
+	if resp, has := o.HandleHook(t.Context(), w1); !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["since"] != int64(7) {
+		t.Fatalf("serial w1 denied: %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: w1.ToolCall})
+	if resp, has := o.HandleHook(t.Context(), w2); !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["since"] != int64(7) {
+		t.Fatalf("serial w2 must be allowed idempotently, got %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: w2.ToolCall})
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("serial duplicate swarm_wait expected passthrough, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle || slot.waitPending != 0 {
+		slot.mu.Unlock()
+		t.Fatalf("serial duplicate swarm_wait left phase=%v waitPending=%d", slot.phase, slot.waitPending)
+	}
+	slot.mu.Unlock()
+
+	// 2. Parallel duplicate [w1, w2] where w2 succeeds FIRST and w1 FAILS second:
+	// w1's error must NOT be dropped; PostInvocation must recover via text-only OK.
+	slot.mu.Lock()
+	slot.enterParkingLocked()
+	slot.coveredSeq = 8
+	slot.mu.Unlock()
+
+	if resp, has := o.HandleHook(t.Context(), w1); !has || resp["decision"] != "allow" {
+		t.Fatalf("parallel w1 denied: %v", resp)
+	}
+	if resp, has := o.HandleHook(t.Context(), w2); !has || resp["decision"] != "allow" {
+		t.Fatalf("parallel w2 denied: %v", resp)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: w2.ToolCall})
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: w1.ToolCall, Error: "wait failed"})
+
+	resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "force_continue" {
+		t.Fatalf("parallel partial failure (ok then err) must force_continue to OK fallback, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "Reply with OK only") {
+		t.Fatalf("expected text-only OK prompt after partial swarm_wait failure, got %v %v", resp, has)
+	}
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected passthrough after OK recovery, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("expected phaseIdle after OK recovery, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+
+	// 3. Parallel duplicate [w1, w2] where w1 FAILS first and w2 SUCCEEDS second:
+	// w2's success must NOT mask w1's failure or skip OK recovery.
+	slot.mu.Lock()
+	slot.enterParkingLocked()
+	slot.coveredSeq = 9
+	slot.mu.Unlock()
+
+	o.HandleHook(t.Context(), w1)
+	o.HandleHook(t.Context(), w2)
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: w1.ToolCall, Error: "wait failed"})
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: w2.ToolCall})
+
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "force_continue" {
+		t.Fatalf("parallel partial failure (err then ok) must force_continue to OK fallback, got %v %v", resp, has)
+	}
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "Reply with OK only") {
+		t.Fatalf("expected text-only OK prompt after err-then-ok swarm_wait, got %v %v", resp, has)
+	}
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected passthrough after OK recovery, got %v %v", resp, has)
 	}
 }

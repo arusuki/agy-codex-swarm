@@ -49,6 +49,33 @@ func TestReviewParallelMembers(t *testing.T) {
 	}
 }
 
+func TestReviewParallelFallback(t *testing.T) {
+	// Previously eight simultaneous fallbacks all allocated seq 2. No fallback
+	// may allocate a native sequence now, and every unsent post must survive.
+	o, dir := setupOrchestrator(t, options{})
+	const count = 8
+	ready := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range count {
+		name := fmt.Sprintf("codex-%d", i)
+		slot := o.getOrCreateCodexSlot(name)
+		slot.phase, slot.relayRetries, slot.outbox = phaseRelaying, 2, []string{"hi"}
+		wg.Go(func() {
+			<-ready
+			o.handleCodexPostInvocation(name)
+			if len(slot.outbox) != 1 {
+				t.Errorf("lost queued message for %s", name)
+			}
+		})
+	}
+	close(ready)
+	wg.Wait()
+	msgs, err := readBoardFile(filepath.Join(dir, "board.jsonl"))
+	if err != nil || len(msgs) != 1 || msgs[0].Seq != 1 {
+		t.Fatalf("unexpected fallback writes: %v %v", msgs, err)
+	}
+}
+
 func TestReviewPagination(t *testing.T) {
 	store := setupTestBoard(t)
 	for i := 2; i <= 21; i++ {
@@ -69,6 +96,25 @@ func TestReviewPagination(t *testing.T) {
 	msgs := got["messages"].([]BoardMessage)
 	if m.LastReadSeq > msgs[len(msgs)-1].Seq || store.UnreadMention("codex") == 0 {
 		t.Errorf("read returned seq %d..%d; head %v; cursor %d; last_read_seq=%d; latest unread @codex=%d", msgs[0].Seq, msgs[len(msgs)-1].Seq, got["head"], c.Cursor(), m.LastReadSeq, store.UnreadMention("codex"))
+	}
+}
+
+func TestReviewPostFailure(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{})
+	slot := o.getOrCreateCodexSlot("codex")
+	slot.phase = phaseRelaying
+	slot.outbox = []string{"@gemini result"}
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	ev.ToolCall.Name = "post_message"
+	ev.ToolCall.ID = "call-1"
+	resp, _ := o.HandleHook(t.Context(), ev)
+	ev.ToolCall.Args = resp["overwrite"].(obj)
+	ev.Event = "PostToolUse"
+	ev.Error = "failed to append"
+	o.HandleHook(t.Context(), ev)
+	end, _ := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if len(slot.outbox) == 0 {
+		t.Errorf("error=%q; outbox=%v; head=%d; returned=%v", ev.Error, slot.outbox, o.board.Head(), end)
 	}
 }
 
@@ -138,6 +184,67 @@ func TestSparseReadAndQueuedPost(t *testing.T) {
 	page = call("read_board", obj{"since": 1, "limit": 1})
 	if c.Cursor() != 3 || store.UnreadMention("codex") != 0 || page["next_since"] != int64(2) || page["has_more"] != true {
 		t.Fatal(page)
+	}
+}
+
+func TestCodexToCodexSteeringAndReconciliation(t *testing.T) {
+	o, dir := setupOrchestrator(t, options{codex: makeMockCodexScript(t, "steer"), project: t.TempDir()})
+	defer o.Close()
+	file := filepath.Join(dir, "members.json")
+	members := o.board.Members()
+	members["codex-b"] = MemberSnapshot{ConversationID: "44444444-4444-4444-8444-444444444444", Role: "worker"}
+	if err := os.WriteFile(file, []byte(jsonString(obj{"members": members})), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.board.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	receiver := o.getOrCreateCodexSlot("codex-b")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan []string, 1)
+	go func() {
+		out, _, _, _ := receiver.client.RunOrResumeTurn(ctx)
+		done <- out
+	}()
+	for {
+		_, _, _, active, _ := receiver.client.Stats()
+		if active && receiver.client.Cursor() == 1 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("receiver failed to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sender := o.getOrCreateCodexSlot("codex")
+	sender.phase = phaseRelaying
+	msg := "@codex-b cross-worker steer"
+	sender.outbox = []string{msg}
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	ev.ToolCall.Name = "post_message"
+	ev.ToolCall.ID = "expected"
+	o.HandleHook(ctx, ev)
+	ev.Event = "PostToolUse"
+	ev.ToolCall.ID = "wrong"
+	o.HandleHook(ctx, ev)
+	if len(sender.outbox) != 1 {
+		t.Fatal("unrelated receipt drained queue")
+	}
+	seedPost(t, o.board, "codex", msg)
+	ev.ToolCall.ID = "expected"
+	ev.Error = "late failure after native commit"
+	o.HandleHook(ctx, ev)
+	if len(sender.outbox) != 0 {
+		t.Fatal("committed post would be duplicated")
+	}
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != "@gemini received steer!" {
+			t.Fatalf("bad cross-worker steer: %v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("steer missed")
 	}
 }
 

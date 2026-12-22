@@ -25,15 +25,50 @@ const (
 )
 
 type codexSlot struct {
-	mu             sync.Mutex
-	name           string
-	client         *codexClient
-	phase          relayPhase
-	outbox         []string
-	coveredSeq     int64
-	relayedThisInv bool
-	relayRetries   int
-	noticeSent     bool
+	postID            string
+	postPending       bool
+	postAfter         int64
+	undelivered       bool
+	waitIDs           map[string]int
+	waitPending       int
+	parkedThisInv     bool
+	waitFailedThisInv bool
+	deniedThisInv     bool
+	parkRetries       int
+	parkTextOnly      bool
+	mu                sync.Mutex
+	name              string
+	client            *codexClient
+	phase             relayPhase
+	outbox            []string
+	coveredSeq        int64
+	relayedThisInv    bool
+	relayRetries      int
+	noticeSent        bool
+}
+
+func (slot *codexSlot) resetInvFlagsLocked() {
+	slot.relayedThisInv = false
+	slot.waitPending = 0
+	slot.waitIDs = nil
+	slot.parkedThisInv = false
+	slot.waitFailedThisInv = false
+	slot.deniedThisInv = false
+}
+
+func (slot *codexSlot) enterParkingLocked() {
+	slot.phase = phaseParking
+	slot.parkRetries = 0
+	slot.parkTextOnly = false
+	slot.resetInvFlagsLocked()
+}
+
+func (slot *codexSlot) rosterLabelLocked() string {
+	label := slot.client.ModelLabel()
+	if slot.undelivered {
+		return "[unsent] " + label
+	}
+	return label
 }
 
 type MonitorReport struct {
@@ -74,6 +109,7 @@ type Orchestrator struct {
 	modelsLoaded     bool
 	injectModelsNext bool
 	injectNoticeNext string
+	steerMu          sync.Mutex
 	lastSteerAt      int64
 	quietSince       time.Time
 	lastReport       MonitorReport
@@ -370,7 +406,32 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 	case "Stop":
 		if IsCodexMember(role) {
 			slot := o.getOrCreateCodexSlot(role)
-			_ = o.board.SyncMember(role, slot.client.ModelLabel(), slot.client.Cursor())
+			slot.mu.Lock()
+			posted := slot.confirmPost(o.board, false)
+			// Stop ends the current native turn. Never strand phaseParking across turns,
+			// or the next @mention wake would skip RunOrResumeTurn.
+			switch slot.phase {
+			case phaseParking, phaseWorking:
+				slot.phase = phaseIdle
+				slot.parkRetries = 0
+				slot.parkTextOnly = false
+				slot.resetInvFlagsLocked()
+			case phaseRelaying:
+				if len(slot.outbox) > 0 {
+					slot.undelivered = true
+				}
+				slot.phase = phaseIdle
+				slot.resetInvFlagsLocked()
+			default:
+				slot.resetInvFlagsLocked()
+			}
+			label := slot.rosterLabelLocked()
+			syncSeq := max(slot.coveredSeq, slot.client.Cursor())
+			slot.mu.Unlock()
+			slot.client.syncRoster(label, syncSeq)
+			if posted {
+				o.steerActiveCodexWorkers()
+			}
 			if stopped, _ := slot.client.IsStopped(); stopped {
 				o.setMemberActivity(role, "stopped")
 			} else {
@@ -582,20 +643,15 @@ func (o *Orchestrator) handleRelayModelError(action, name, errMsg string) {
 // steerActiveCodexWorkers checks newly posted board messages and immediately
 // calls turn/steer on any mentioned Codex worker that is currently mid-turn.
 func (o *Orchestrator) steerActiveCodexWorkers() {
-	o.mu.Lock()
-	since := o.lastSteerAt
-	o.mu.Unlock()
-
+	o.steerMu.Lock()
+	defer o.steerMu.Unlock()
 	head := o.board.Head()
-	if head <= since {
+	if head <= o.lastSteerAt {
 		return
 	}
-	targets := o.board.MentionedCodexSince(since)
-
+	targets := o.board.MentionedCodexSince(o.lastSteerAt)
+	o.lastSteerAt = head
 	o.mu.Lock()
-	if head > o.lastSteerAt {
-		o.lastSteerAt = head
-	}
 	slots := make(map[string]*codexSlot, len(targets))
 	for name := range targets {
 		if s := o.codexSlots[name]; s != nil {
@@ -620,24 +676,49 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	slot.mu.Lock()
 	phase := slot.phase
 
-	if phase == phaseRelaying && len(slot.outbox) > 0 {
-		slot.relayedThisInv = false
+	if phase == phaseParking {
+		// Two-step parking (after post_message cleared outbox) or bounded retry
+		// inside the same turn: never re-enter RunOrResumeTurn while parking.
+		retries := slot.parkRetries
+		textOnly := slot.parkTextOnly || retries >= 2
+		slot.resetInvFlagsLocked()
+		slot.mu.Unlock()
+		if textOnly {
+			return textParkPromptResponse("Finish parking now."), true
+		}
+		if retries > 0 {
+			return parkRetryPromptResponse(), true
+		}
+		return parkPromptResponse("Board post confirmed."), true
+	}
+
+	if len(slot.outbox) > 0 && (phase == phaseRelaying || slot.undelivered) {
+		if slot.undelivered {
+			slot.undelivered = false
+			slot.relayRetries = 0
+			slot.phase = phaseRelaying
+		}
+		slot.resetInvFlagsLocked()
 		slot.mu.Unlock()
 		return relayPromptResponse(), true
 	}
 
 	_ = o.board.Refresh()
 	if phase == phaseIdle && slot.client.ConsumeSteeredWake(o.board.UnreadMention(role)) {
-		slot.phase = phaseParking
+		slot.enterParkingLocked()
 		slot.coveredSeq = max(slot.coveredSeq, slot.client.Cursor())
+		seq := slot.coveredSeq
+		label := slot.rosterLabelLocked()
 		slot.mu.Unlock()
-		_ = o.board.SyncMember(role, slot.client.ModelLabel(), slot.coveredSeq)
+		slot.client.syncRoster(label, seq)
 		return parkPromptResponse("Already handled mid-turn via steer."), true
 	}
 
 	slot.phase = phaseWorking
-	slot.relayedThisInv = false
 	slot.relayRetries = 0
+	slot.parkRetries = 0
+	slot.parkTextOnly = false
+	slot.resetInvFlagsLocked()
 	slot.mu.Unlock()
 
 	o.setMemberActivity(role, "working")
@@ -654,15 +735,17 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	slot.outbox = outbox
 	slot.coveredSeq = max(slot.coveredSeq, coveredSeq)
 	if len(slot.outbox) > 0 {
+		slot.undelivered = false
 		slot.phase = phaseRelaying
 	} else {
-		slot.phase = phaseParking
+		slot.enterParkingLocked()
 	}
 	nextPhase := slot.phase
 	syncSeq := slot.coveredSeq
+	label := slot.rosterLabelLocked()
 	slot.mu.Unlock()
 
-	_ = o.board.SyncMember(role, slot.client.ModelLabel(), syncSeq)
+	slot.client.syncRoster(label, syncSeq)
 	o.publishMonitor(time.Now())
 
 	if nextPhase == phaseRelaying {
@@ -676,65 +759,197 @@ func (o *Orchestrator) handleCodexPreToolUse(role string, ev HookEvent) (obj, bo
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
-	if slot.phase == phaseRelaying && ev.ToolCall.Name == "post_message" && len(slot.outbox) > 0 {
+	if slot.phase == phaseRelaying && ev.ToolCall.Name == "post_message" && len(slot.outbox) > 0 && !slot.postPending {
+		if err := o.board.Refresh(); err != nil {
+			return obj{"decision": "deny", "reason": "Board unavailable, retry later."}, true
+		}
+		slot.postPending = true
+		slot.postID = ev.ToolCall.ID
+		slot.postAfter = o.board.Head()
 		return obj{
 			"decision":  "allow",
 			"overwrite": obj{"text": slot.outbox[0]},
 		}, true
 	}
-	if slot.phase == phaseParking && ev.ToolCall.Name == "swarm_wait" {
+	if slot.phase == phaseParking || slot.parkedThisInv {
+		if ev.ToolCall.Name == "swarm_wait" {
+			slot.waitPending++
+			if ev.ToolCall.ID != "" {
+				if slot.waitIDs == nil {
+					slot.waitIDs = map[string]int{}
+				}
+				slot.waitIDs[ev.ToolCall.ID]++
+			}
+			return obj{
+				"decision":  "allow",
+				"overwrite": obj{"since": slot.coveredSeq, "mentions_only": true},
+			}, true
+		}
+		slot.deniedThisInv = true
 		return obj{
-			"decision":  "allow",
-			"overwrite": obj{"since": slot.coveredSeq, "mentions_only": true},
+			"decision": "deny",
+			"reason":   "Codex park step: only call swarm_wait(since=0, mentions_only=true), or reply OK without calling tools.",
 		}, true
 	}
 	return obj{
 		"decision": "deny",
-		"reason":   "Codex relay step: only call post_message(text=\"relay\") when instructed, otherwise reply OK without calling tools.",
+		"reason":   "Codex relay step: only call post_message(text=\"relay\") when instructed, otherwise call swarm_wait(since=0, mentions_only=true) or reply OK without calling tools.",
 	}, true
+}
+
+// A missing or failed receipt is ambiguous if agy committed before the error.
+// Check only new posts from this worker, never old identical messages.
+func (slot *codexSlot) confirmPost(board *BoardStore, success bool) bool {
+	if !slot.postPending || len(slot.outbox) == 0 {
+		return false
+	}
+	if err := board.Refresh(); err == nil {
+		for _, m := range board.Messages() {
+			if m.Seq > slot.postAfter && m.Agent == slot.name && m.Text == slot.outbox[0] {
+				success = true
+				slot.client.mu.Lock()
+				slot.client.markReadLocked(m.Seq)
+				slot.coveredSeq = max(slot.coveredSeq, slot.client.cursor)
+				slot.client.mu.Unlock()
+				break
+			}
+		}
+	} else if !success {
+		return false
+	}
+	slot.postPending = false
+	if !success {
+		return false
+	}
+	slot.outbox = slot.outbox[1:]
+	slot.relayedThisInv = true
+	slot.relayRetries = 0
+	if len(slot.outbox) == 0 {
+		slot.phase = phaseParking
+		slot.parkRetries = 0
+		slot.parkTextOnly = false
+	}
+	return true
 }
 
 func (o *Orchestrator) handleCodexPostToolUse(role string, ev HookEvent) (obj, bool) {
 	slot := o.getOrCreateCodexSlot(role)
 	slot.mu.Lock()
-	if ev.ToolCall.Name == "post_message" && slot.phase == phaseRelaying && len(slot.outbox) > 0 {
-		slot.outbox = slot.outbox[1:]
-		slot.relayedThisInv = true
-		slot.relayRetries = 0
-		if len(slot.outbox) == 0 {
-			slot.phase = phaseParking
+	posted := false
+	switch {
+	case ev.ToolCall.Name == "post_message" && slot.phase == phaseRelaying && ev.ToolCall.ID == slot.postID:
+		posted = slot.confirmPost(o.board, ev.Error == "")
+	case ev.ToolCall.Name == "swarm_wait" && (slot.phase == phaseParking || slot.parkedThisInv) && slot.waitPending > 0:
+		matched := ev.ToolCall.ID == "" || len(slot.waitIDs) == 0
+		if !matched && slot.waitIDs[ev.ToolCall.ID] > 0 {
+			matched = true
+			slot.waitIDs[ev.ToolCall.ID]--
+			if slot.waitIDs[ev.ToolCall.ID] == 0 {
+				delete(slot.waitIDs, ev.ToolCall.ID)
+			}
+		}
+		if matched {
+			slot.waitPending--
+			if ev.Error == "" {
+				slot.parkedThisInv = true
+				if !slot.waitFailedThisInv {
+					slot.phase = phaseIdle
+					slot.parkRetries = 0
+					slot.parkTextOnly = false
+				}
+			} else {
+				slot.waitFailedThisInv = true
+				slot.phase = phaseParking
+			}
 		}
 	}
 	syncSeq := slot.coveredSeq
+	label := slot.rosterLabelLocked()
 	slot.mu.Unlock()
-
-	_ = o.board.Refresh()
-	_ = o.board.SyncMember(role, slot.client.ModelLabel(), syncSeq)
+	slot.client.syncRoster(label, syncSeq)
+	if posted {
+		o.steerActiveCodexWorkers()
+	}
 	return nil, false
 }
 
 func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 	slot := o.getOrCreateCodexSlot(role)
 	slot.mu.Lock()
+	if slot.confirmPost(o.board, false) {
+		defer o.steerActiveCodexWorkers()
+	}
 	phase := slot.phase
 	relayed := slot.relayedThisInv
+	parked := slot.parkedThisInv
+	waitFailed := slot.waitFailedThisInv
+	denied := slot.deniedThisInv
 	syncSeq := slot.coveredSeq
+	label := slot.rosterLabelLocked()
+
+	if parked && !waitFailed {
+		// swarm_wait already completed cleanly in PostToolUse and moved phase to
+		// phaseIdle; passthrough so agy's native wait-check/Stop hooks finalize.
+		slot.phase = phaseIdle
+		slot.parkRetries = 0
+		slot.parkTextOnly = false
+		slot.resetInvFlagsLocked()
+		slot.mu.Unlock()
+		slot.client.syncRoster(label, syncSeq)
+		return nil, false
+	}
 
 	if phase == phaseParking {
+		if relayed {
+			// Last post_message just landed in this invocation. Do not terminate on
+			// post_message (Swarm UI would stay stuck on working / "Posting to the
+			// board"); continue to one lightweight parking invocation for swarm_wait.
+			slot.parkRetries = 0
+			slot.parkTextOnly = false
+			slot.resetInvFlagsLocked()
+			slot.mu.Unlock()
+			slot.client.syncRoster(label, syncSeq)
+			return nil, false
+		}
+		if denied || waitFailed {
+			slot.parkRetries++
+			if waitFailed {
+				slot.parkTextOnly = true
+			}
+			slot.resetInvFlagsLocked()
+			if slot.parkRetries <= 2 {
+				slot.mu.Unlock()
+				slot.client.syncRoster(label, syncSeq)
+				return obj{"terminationBehavior": "force_continue"}, true
+			}
+			slot.phase = phaseIdle
+			slot.parkRetries = 0
+			slot.parkTextOnly = false
+			slot.mu.Unlock()
+			slot.client.syncRoster(label, syncSeq)
+			return obj{"terminationBehavior": "terminate"}, true
+		}
+		// Model either finished parking with a zero-tool text reply (e.g. "OK")
+		// or swarm_wait ran without a PostToolUse receipt. Reset to phaseIdle and
+		// let agy finalize the turn naturally.
 		slot.phase = phaseIdle
+		slot.parkRetries = 0
+		slot.parkTextOnly = false
+		slot.resetInvFlagsLocked()
 		slot.mu.Unlock()
-		_ = o.board.SyncMember(role, slot.client.ModelLabel(), syncSeq)
-		return obj{"terminationBehavior": "terminate"}, true
+		slot.client.syncRoster(label, syncSeq)
+		return nil, false
 	}
 
 	if phase == phaseRelaying {
 		if relayed && len(slot.outbox) > 0 {
-			slot.relayedThisInv = false
+			slot.resetInvFlagsLocked()
 			slot.mu.Unlock()
 			return nil, false
 		}
 		if !relayed && len(slot.outbox) > 0 {
 			slot.relayRetries++
+			slot.resetInvFlagsLocked()
 			if slot.relayRetries <= 2 {
 				slot.mu.Unlock()
 				return obj{
@@ -746,22 +961,27 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 					}},
 				}, true
 			}
-			remaining := append([]string(nil), slot.outbox...)
-			slot.outbox = nil
+			// Only agy can assign a sequence AND wake a native waiter. Leave the
+			// queue intact for the next invocation instead of forging a board entry.
+			count := len(slot.outbox)
+			slot.undelivered = true
 			slot.phase = phaseIdle
 			slot.mu.Unlock()
-			for _, txt := range remaining {
-				_, _ = o.board.AppendFallback(role, txt)
-			}
-			_ = o.board.SyncMember(role, slot.client.ModelLabel(), max(syncSeq, o.board.Head()))
-			o.Note("codex_relay_fallback", "worker", role, "count", len(remaining))
+			o.mu.Lock()
+			o.injectNoticeNext += fmt.Sprintf("\n[agy-codex-swarm] @%s has %d unconfirmed board posts. Mention it to retry delivery.", role, count)
+			o.mu.Unlock()
+			o.Note("codex_relay_unconfirmed", "worker", role, "count", count)
+			slot.client.syncRoster("[unsent] "+slot.client.ModelLabel(), syncSeq)
 			return obj{"terminationBehavior": "terminate"}, true
 		}
 	}
 
 	slot.phase = phaseIdle
+	slot.parkRetries = 0
+	slot.parkTextOnly = false
+	slot.resetInvFlagsLocked()
 	slot.mu.Unlock()
-	_ = o.board.SyncMember(role, slot.client.ModelLabel(), syncSeq)
+	slot.client.syncRoster(label, syncSeq)
 	return obj{"terminationBehavior": "terminate"}, true
 }
 
@@ -786,10 +1006,38 @@ func relayPromptResponseWithSummary(summary string) obj {
 }
 
 func parkPromptResponse(summary string) obj {
+	msg := "[SWARM_BRIDGE_PARK] Call swarm_wait(since=0, mentions_only=true) once now to park. Do not call any other tool or write explanations."
+	if summary != "" {
+		msg = summary + "\n" + msg
+	}
 	return obj{
 		"injectSteps": []obj{{
 			"systemMessage": obj{
-				"systemMessage": summary + "\n[SWARM_BRIDGE_PARK] Reply with OK only. Do not call any tool.",
+				"systemMessage": msg,
+			},
+		}},
+	}
+}
+
+func parkRetryPromptResponse() obj {
+	return obj{
+		"injectSteps": []obj{{
+			"systemMessage": obj{
+				"systemMessage": "[SWARM_BRIDGE_PARK] REQUIRED: Call swarm_wait(since=0, mentions_only=true) once now, or reply OK without calling any other tool.",
+			},
+		}},
+	}
+}
+
+func textParkPromptResponse(summary string) obj {
+	msg := "[SWARM_BRIDGE_PARK] Reply with OK only. Do not call any tool."
+	if summary != "" {
+		msg = summary + "\n" + msg
+	}
+	return obj{
+		"injectSteps": []obj{{
+			"systemMessage": obj{
+				"systemMessage": msg,
 			},
 		}},
 	}
@@ -864,6 +1112,11 @@ func (o *Orchestrator) publishMonitor(now time.Time) {
 		if stopReason != "" {
 			entry["stop_reason"] = stopReason
 		}
+		slot.mu.Lock()
+		if slot.undelivered {
+			entry["unconfirmed_posts"] = len(slot.outbox)
+		}
+		slot.mu.Unlock()
 		codexStats[name] = entry
 	}
 
