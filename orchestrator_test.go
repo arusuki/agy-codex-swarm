@@ -961,3 +961,56 @@ func TestCodexDuplicateSwarmWaitSerialParallelAndPartialFailure(t *testing.T) {
 		t.Fatalf("expected passthrough after OK recovery, got %v %v", resp, has)
 	}
 }
+
+func TestCodexMidRelayWorkspaceFailureDoesNotLoop(t *testing.T) {
+	parent, child := t.TempDir(), t.TempDir()
+	o, swarmDir := setupOrchestrator(t, options{project: parent})
+	raw, err := os.ReadFile(filepath.Join(swarmDir, "members.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Configure an isolated branch workspace for codex, then pass a mismatched Cwd mid-relay.
+	body := strings.Replace(string(raw), testCodexID+"\"", testCodexID+"\",\"workspace_mode\":\"branch\",\"workspace\":"+jsonString(child), 1)
+	if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.board.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	slot := o.getOrCreateCodexSlot("codex")
+	slot.mu.Lock()
+	slot.phase = phaseRelaying
+	slot.outbox = []string{"@gemini queued"}
+	slot.mu.Unlock()
+
+	// Trigger workspace/identity verification failure mid-relay by passing mismatched cwd.
+	resp, has := o.HandleHook(t.Context(), HookEvent{
+		Event:          "PreInvocation",
+		ConversationID: testCodexID,
+		Cwd:            t.TempDir(),
+	})
+	if !has || !strings.Contains(jsonString(resp), "Reply with OK only") {
+		t.Fatalf("expected text-only park prompt on workspace failure, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle || !slot.undelivered || len(slot.outbox) != 1 {
+		slot.mu.Unlock()
+		t.Fatalf("workspace failure mid-relay must reset phaseIdle and keep outbox undelivered: phase=%v undelivered=%v outbox=%v", slot.phase, slot.undelivered, slot.outbox)
+	}
+	slot.mu.Unlock()
+
+	// PreToolUse remains fail-closed (denies even swarm_wait and post_message).
+	for _, tool := range []string{"post_message", "swarm_wait", "run_command"} {
+		ev := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+		ev.ToolCall.Name = tool
+		if r, h := o.HandleHook(t.Context(), ev); !h || r["decision"] != "deny" {
+			t.Fatalf("expected deny for %s after workspace failure, got %v %v", tool, r, h)
+		}
+	}
+
+	// Model replies "OK" -> PostInvocation must terminate cleanly without force_continue conflict loop!
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID})
+	if !has || resp["terminationBehavior"] != "terminate" {
+		t.Fatalf("expected clean terminate (no force_continue loop) after workspace failure, got %v %v", resp, has)
+	}
+}

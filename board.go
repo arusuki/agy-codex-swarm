@@ -46,6 +46,7 @@ type MemberSnapshot struct {
 	AppliedModel       string `json:"applied_model,omitempty"`
 	Model              string `json:"model,omitempty"`
 	WorkspaceMode      string `json:"workspace_mode,omitempty"`
+	Workspace          string `json:"workspace,omitempty"`
 	Phase              string `json:"phase,omitempty"`
 	WakeMode           string `json:"wake_mode,omitempty"`
 	WaitSince          int64  `json:"wait_since"`

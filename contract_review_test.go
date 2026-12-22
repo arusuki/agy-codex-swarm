@@ -16,6 +16,30 @@ func TestReviewModelCatalogTab(t *testing.T) {
 	}
 }
 
+func TestReviewWorkerWorkspace(t *testing.T) {
+	parent, child := t.TempDir(), t.TempDir()
+	o, dir := setupOrchestrator(t, options{project: parent})
+	raw, err := os.ReadFile(filepath.Join(dir, "members.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(string(raw), testCodexID+"\"", testCodexID+"\",\"workspace_mode\":\"branch\",\"workspace\":"+jsonString(child), 1)
+	if err := os.WriteFile(filepath.Join(dir, "members.json"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.board.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "SessionStart", ConversationID: testCodexID, Cwd: child})
+	child, err = realDir(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := o.getOrCreateCodexSlot("codex").client.project; p != child {
+		t.Errorf("Codex project %q; worker CWD %q", p, child)
+	}
+}
+
 func TestReviewDuplicateNameNotRelayFailure(t *testing.T) {
 	o, _ := setupOrchestrator(t, options{relayModel: "gemini-4-hydrogen-low"})
 	o.queryAgyModelsFn = func(context.Context, string) ([]AgyModelInfo, error) {
@@ -127,5 +151,16 @@ func TestHookFilesPreservedOnErrors(t *testing.T) {
 	}
 	if err := runUninstall(); err == nil {
 		t.Fatal("hooks read error ignored")
+	}
+}
+
+func TestIsolatedWorkspaceRejectsUnsafeFallback(t *testing.T) {
+	parent := t.TempDir()
+	for _, mode := range []string{"branch", "share"} {
+		for _, dir := range []string{"", parent, t.TempDir(), filepath.Join(parent, "missing")} {
+			if _, err := workerProject(MemberSnapshot{WorkspaceMode: mode, Workspace: dir}, parent, parent); err == nil {
+				t.Errorf("unsafe workspace accepted: %s %s", mode, dir)
+			}
+		}
 	}
 }

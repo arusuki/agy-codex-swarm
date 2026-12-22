@@ -287,12 +287,46 @@ func (r *modelRequest) targets(worker string) bool {
 	return r.group && copy && prefix == r.name
 }
 
+// Only native agy knows which worktree it provisioned for this conversation.
+func workerProject(m MemberSnapshot, parent, cwd string) (string, error) {
+	isolated := m.WorkspaceMode == "branch" || m.WorkspaceMode == "share"
+	if !isolated && m.WorkspaceMode != "" && m.WorkspaceMode != "inherit" {
+		return "", fmt.Errorf("unknown native workspace mode")
+	}
+	if !isolated && m.Workspace == "" {
+		return parent, nil
+	}
+	if !filepath.IsAbs(m.Workspace) {
+		return "", fmt.Errorf("missing worker workspace")
+	}
+	dir, err := realDir(m.Workspace)
+	if err != nil {
+		return "", err
+	}
+	if isolated {
+		root, err := realDir(parent)
+		if err != nil || root == dir {
+			return "", fmt.Errorf("unisolated worker workspace")
+		}
+	}
+	if cwd != "" {
+		actual, err := realDir(cwd)
+		if err != nil || actual != dir {
+			return "", fmt.Errorf("worker cwd disagrees with roster")
+		}
+	}
+	return dir, nil
+}
+
 func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if s, ok := o.codexSlots[name]; ok {
 		return s
 	}
+	m, _ := o.board.Member(name)
+	opts := o.opts
+	opts.project, _ = workerProject(m, opts.project, "")
 	spec, ok := o.workerModels[name]
 	if !ok {
 		if prefix, copy := copyGroupPrefix(name); copy {
@@ -306,7 +340,7 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 			break
 		}
 	}
-	client := newCodexClient(o.ctx, name, spec, o.opts, o.board, o.Note, func(member, state string) {
+	client := newCodexClient(o.ctx, name, spec, opts, o.board, o.Note, func(member, state string) {
 		o.mu.Lock()
 		o.activities[member] = state
 		o.mu.Unlock()
@@ -370,6 +404,33 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 		return nil, false
 	}
 
+	if IsCodexMember(role) && (ev.Event == "SessionStart" || ev.Event == "PreInvocation") {
+		// Always check the current native identity before a process can start.
+		err := o.board.Refresh()
+		m, found := o.board.Member(role)
+		slot := o.getOrCreateCodexSlot(role)
+		dir, dirErr := workerProject(m, o.opts.project, ev.Cwd)
+		if err != nil || !found || m.IsKilled() || m.ConversationID != ev.ConversationID || slot.client.memberCID != m.ConversationID || dirErr != nil || dir != slot.client.project {
+			slot.client.Stop("worker workspace or identity unavailable")
+			slot.mu.Lock()
+			slot.workGen++
+			if len(slot.outbox) > 0 {
+				slot.undelivered = true
+			}
+			slot.phase = phaseIdle
+			slot.parkRetries = 0
+			slot.parkTextOnly = false
+			slot.resetInvFlagsLocked()
+			slot.mu.Unlock()
+			o.mu.Lock()
+			o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] @%s stopped because its native workspace or identity could not be verified.", role)
+			o.mu.Unlock()
+			if ev.Event == "PreInvocation" {
+				return textParkPromptResponse("Codex workspace unavailable."), true
+			}
+			return nil, false
+		}
+	}
 	switch ev.Event {
 	case "SessionStart":
 		if IsCodexMember(role) {
