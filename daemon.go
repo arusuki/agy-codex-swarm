@@ -133,17 +133,24 @@ func runInstall(args []string) error {
 		}
 	}
 
-	// Auto-select cheapest agy model or validate user-specified --relay-model against live `agy models`.
-	var agyModels []AgyModelInfo
-	var agyQueryErr error
-	if resolvedAgy != "" && !strings.EqualFold(strings.TrimSpace(relayModel), "inherit") &&
-		!strings.EqualFold(strings.TrimSpace(relayModel), "none") &&
-		!strings.EqualFold(strings.TrimSpace(relayModel), "off") {
-		agyModels, agyQueryErr = QueryAgyModels(context.Background(), resolvedAgy)
-	}
-	chosenRelay, autoPicked, err := resolveRelayModel(relayModel, agyModels)
-	if err != nil {
-		return err
+	// Auto-select cheapest agy model or validate explicit --relay-model against live `agy models`.
+	// Never silently degrade "auto" to "inherit" (which could burn an expensive primary model).
+	reqRelay := strings.TrimSpace(relayModel)
+	explicitInherit := strings.EqualFold(reqRelay, "inherit") || strings.EqualFold(reqRelay, "none") || strings.EqualFold(reqRelay, "off")
+	var chosenRelay string
+	var autoPicked bool
+	if !explicitInherit {
+		if resolvedAgy == "" {
+			return fmt.Errorf("agy executable not found (%s): cannot verify cheapest relay model (pass --agy or explicitly opt in with --relay-model=inherit)", agyBin)
+		}
+		agyModels, qerr := QueryAgyModels(context.Background(), resolvedAgy)
+		if qerr != nil {
+			return fmt.Errorf("cannot query `%s models` to pick a cheap relay model: %w (check agy login, or explicitly opt in with --relay-model=inherit)", resolvedAgy, qerr)
+		}
+		chosenRelay, autoPicked, err = resolveRelayModel(reqRelay, agyModels)
+		if err != nil {
+			return err
+		}
 	}
 
 	exe, err := os.Executable()
@@ -218,10 +225,8 @@ func runInstall(args []string) error {
 		fmt.Printf("  Relay model: %s (auto-selected cheapest from `agy models`)\n", chosenRelay)
 	case chosenRelay != "":
 		fmt.Printf("  Relay model: %s (verified against `agy models`)\n", chosenRelay)
-	case agyQueryErr != nil:
-		fmt.Printf("  Relay model: inherit (could not query `agy models`: %v)\n", agyQueryErr)
 	default:
-		fmt.Printf("  Relay model: inherit\n")
+		fmt.Printf("  Relay model: inherit (explicitly opted in)\n")
 	}
 	fmt.Printf("\nNow just run `agy` in any project and use `/swarm ...` with workers named `codex` or `codex-*`.\n")
 	return nil
@@ -410,6 +415,7 @@ func runDaemon(args []string) error {
 
 	opts := options{
 		project:    project,
+		agy:        cfg.AgyBin,
 		codex:      cfg.CodexBin,
 		codexModel: cfg.CodexModel,
 		relayModel: cfg.RelayModel,

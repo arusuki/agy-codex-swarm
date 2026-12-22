@@ -91,17 +91,19 @@ func parseArgs(args []string) (o options, err error) {
 		}
 	}
 	if o.relayModel != "" {
-		if agyModels, qerr := QueryAgyModels(context.Background(), o.agy); qerr == nil && len(agyModels) > 0 {
-			resolved, _, rerr := resolveRelayModel(o.relayModel, agyModels)
+		reqRelay := strings.TrimSpace(o.relayModel)
+		if strings.EqualFold(reqRelay, "inherit") || strings.EqualFold(reqRelay, "none") || strings.EqualFold(reqRelay, "off") {
+			o.relayModel = ""
+		} else {
+			agyModels, qerr := QueryAgyModels(context.Background(), o.agy)
+			if qerr != nil {
+				return o, fmt.Errorf("cannot verify --relay-model %q via `%s models`: %w", reqRelay, o.agy, qerr)
+			}
+			resolved, _, rerr := resolveRelayModel(reqRelay, agyModels)
 			if rerr != nil {
 				return o, rerr
 			}
 			o.relayModel = resolved
-		} else if strings.EqualFold(strings.TrimSpace(o.relayModel), "auto") ||
-			strings.EqualFold(strings.TrimSpace(o.relayModel), "inherit") ||
-			strings.EqualFold(strings.TrimSpace(o.relayModel), "none") ||
-			strings.EqualFold(strings.TrimSpace(o.relayModel), "off") {
-			o.relayModel = ""
 		}
 	}
 	o.exe, err = os.Executable()

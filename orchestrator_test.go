@@ -325,7 +325,12 @@ func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := runInstall([]string{"--agy", "/nonexistent-agy", "--codex", fakeCodex, "--relay-model", "gemini-helium-low"}); err != nil {
+	fakeAgy := filepath.Join(t.TempDir(), "agy")
+	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\necho 'gemini-helium-low  Gemini Helium (Low)'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runInstall([]string{"--agy", fakeAgy, "--codex", fakeCodex, "--relay-model", "gemini-helium-low"}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(hooksPath)

@@ -417,8 +417,9 @@ env = {
 }
 
 if opt.mode == "bare":
-    # Install global hooks + skill into isolated HOME, then launch BARE `agy` directly!
-    res = subprocess.run([str(binary), "install", "--codex", str(codex_bin)], env=env, capture_output=True, text=True, check=True)
+    # Install global hooks + skill into isolated HOME (offline test only has fake "Local UI" model, so explicitly pass --relay-model inherit),
+    # then launch BARE `agy` directly!
+    res = subprocess.run([str(binary), "install", "--codex", str(codex_bin), "--relay-model", "inherit"], env=env, capture_output=True, text=True, check=True)
     print(res.stdout.strip(), flush=True)
     argv = [str(agy_bin), "--new-project", "--sandbox", "--model", "Local UI", "-i", f"/swarm {task_marker}"]
 

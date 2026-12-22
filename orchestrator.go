@@ -62,6 +62,10 @@ type Orchestrator struct {
 	mu               sync.Mutex
 	rootCID          string
 	relayModel       string
+	failedRelays     map[string]bool
+	relayBlocked     bool
+	relayBlockReason string
+	queryAgyModelsFn func(context.Context, string) ([]AgyModelInfo, error)
 	frontCalls       int
 	activities       map[string]string // member name -> working | waiting | stopped | unknown
 	codexSlots       map[string]*codexSlot
@@ -78,16 +82,18 @@ type Orchestrator struct {
 
 func NewOrchestrator(ctx context.Context, cancel context.CancelCauseFunc, opts options, brainDir string, traceFile *os.File) *Orchestrator {
 	return &Orchestrator{
-		opts:         opts,
-		ctx:          ctx,
-		cancel:       cancel,
-		brainDir:     brainDir,
-		board:        NewBoardStore(),
-		traceFile:    traceFile,
-		relayModel:   opts.relayModel,
-		activities:   map[string]string{},
-		codexSlots:   map[string]*codexSlot{},
-		workerModels: map[string]modelSpec{},
+		opts:             opts,
+		ctx:              ctx,
+		cancel:           cancel,
+		brainDir:         brainDir,
+		board:            NewBoardStore(),
+		traceFile:        traceFile,
+		relayModel:       opts.relayModel,
+		failedRelays:     map[string]bool{},
+		queryAgyModelsFn: QueryAgyModels,
+		activities:       map[string]string{},
+		codexSlots:       map[string]*codexSlot{},
+		workerModels:     map[string]modelSpec{},
 	}
 }
 
@@ -397,6 +403,14 @@ func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, b
 		}
 		spec := parseModelSpec(rawModel)
 		o.mu.Lock()
+		if o.relayBlocked {
+			reason := o.relayBlockReason
+			o.mu.Unlock()
+			return obj{
+				"decision": "deny",
+				"reason":   reason,
+			}, true
+		}
 		o.workerModels[name] = spec
 		relay := o.relayModel
 		o.mu.Unlock()
@@ -417,6 +431,14 @@ func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, b
 		}
 		spec := parseModelSpec(rawModel)
 		o.mu.Lock()
+		if o.relayBlocked {
+			reason := o.relayBlockReason
+			o.mu.Unlock()
+			return obj{
+				"decision": "deny",
+				"reason":   reason,
+			}, true
+		}
 		o.workerModels[name] = spec
 		relay := o.relayModel
 		var matched []*codexSlot
@@ -472,19 +494,8 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 			}
 		case "add":
 			if IsCodexMember(name) {
-				// Runtime foolproofing: if a configured relay_model was retired/rejected by agy,
-				// immediately clear it so a retry inherits coordinator's model cleanly.
 				if ev.Error != "" {
-					o.mu.Lock()
-					prev := o.relayModel
-					if prev != "" {
-						o.relayModel = ""
-						o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] Relay model %q was rejected by agy (%s). Automatically fell back to inheriting your current model—please retry swarm(action=\"add\", name=%q).", prev, ev.Error, name)
-					}
-					o.mu.Unlock()
-					if prev != "" {
-						o.Note("relay_model_fallback", "previous", prev, "error", ev.Error)
-					}
+					o.handleRelayModelError(action, name, ev.Error)
 					break
 				}
 				// Handle both single worker ("codex") and sharded copies ("codex-1".."codex-k").
@@ -501,16 +512,7 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 		case "model":
 			if IsCodexMember(name) {
 				if ev.Error != "" {
-					o.mu.Lock()
-					prev := o.relayModel
-					if prev != "" {
-						o.relayModel = ""
-						o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] Relay model %q was rejected by agy (%s). Automatically fell back to inheriting your current model.", prev, ev.Error)
-					}
-					o.mu.Unlock()
-					if prev != "" {
-						o.Note("relay_model_fallback", "previous", prev, "error", ev.Error)
-					}
+					o.handleRelayModelError(action, name, ev.Error)
 					break
 				}
 				o.mu.Lock()
@@ -532,6 +534,49 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 	}
 	o.publishMonitor(time.Now())
 	return nil, false
+}
+
+// handleRelayModelError never silently falls back to inheriting an expensive
+// primary model. It first tries to pick the next cheapest lightweight model
+// from live `agy models`; if none exists, it blocks further Codex spawns and
+// instructs the coordinator to inform the user explicitly.
+func (o *Orchestrator) handleRelayModelError(action, name, errMsg string) {
+	o.mu.Lock()
+	prev := o.relayModel
+	if prev == "" {
+		o.mu.Unlock()
+		return
+	}
+	o.failedRelays[strings.ToLower(prev)] = true
+	exclude := make([]string, 0, len(o.failedRelays))
+	for k := range o.failedRelays {
+		exclude = append(exclude, k)
+	}
+	queryFn := o.queryAgyModelsFn
+	agyBin := o.opts.agy
+	o.mu.Unlock()
+
+	if queryFn != nil {
+		if models, err := queryFn(o.ctx, agyBin); err == nil {
+			if next, ok := pickCheapestRelayModel(models, exclude...); ok {
+				o.mu.Lock()
+				o.relayModel = next.ID
+				o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] Relay model %q failed (%s). Automatically switched to next cheapest lightweight model %q — please retry swarm(action=%q, name=%q).",
+					prev, errMsg, next.ID, action, name)
+				o.mu.Unlock()
+				o.Note("relay_model_switched", "from", prev, "to", next.ID, "error", errMsg)
+				return
+			}
+		}
+	}
+
+	reason := fmt.Sprintf("Relay model %q failed (%s) and no other cheap agy model is available; refusing to silently fall back to your primary model. Tell the user to run `agy-codex-swarm install` or explicitly opt in with `--relay-model inherit`.", prev, errMsg)
+	o.mu.Lock()
+	o.relayBlocked = true
+	o.relayBlockReason = reason
+	o.injectNoticeNext = "[agy-codex-swarm] " + reason
+	o.mu.Unlock()
+	o.Note("relay_model_blocked", "previous", prev, "error", errMsg)
 }
 
 // steerActiveCodexWorkers checks newly posted board messages and immediately
