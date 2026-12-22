@@ -100,6 +100,11 @@ func (o *Orchestrator) restoreWorkers() error {
 			continue
 		}
 		slot.coveredSeq = slot.client.Cursor()
+		// Shutdown may have raced a busy roster. Only replay state from a
+		// binding verified against this coordinator, member and checkout.
+		if label := slot.client.ModelLabel(); slot.coveredSeq > m.LastReadSeq || label != m.Model {
+			slot.client.syncRoster(label, slot.coveredSeq)
+		}
 		o.activities[name] = "waiting"
 	}
 	return nil

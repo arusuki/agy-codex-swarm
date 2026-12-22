@@ -233,6 +233,9 @@ func (o *Orchestrator) Close() {
 	for _, s := range slots {
 		s.client.Stop("session closed")
 	}
+	if err := o.board.Close(); err != nil {
+		o.Note("roster_flush_failed", "error", err.Error())
+	}
 
 	o.mu.Lock()
 	rep := o.lastReport

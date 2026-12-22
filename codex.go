@@ -411,9 +411,7 @@ func (c *codexClient) syncRoster(label string, seq int64) {
 	if err := c.saveBinding(); err != nil {
 		c.note("worker_binding_save_failed")
 	}
-	if err := c.board.syncMember(c.name, c.memberCID, label, seq); err != nil {
-		c.note("roster_sync_failed")
-	}
+	c.board.projectMember(rosterKey{c.name, c.memberCID}, label, max(seq, c.Cursor()), c.note)
 }
 
 func (c *codexClient) note(kind string, attrs ...any) {
