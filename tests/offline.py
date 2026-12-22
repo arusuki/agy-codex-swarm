@@ -23,7 +23,17 @@ parser.add_argument(
     default="normal",
 )
 parser.add_argument("--conflict", action="store_true", help="Pre-populate project/.agents to verify zero mutation")
+parser.add_argument("--workspace", choices=["inherit", "branch", "share"], default="inherit")
+parser.add_argument("--switch-wait", action="store_true", help="Switch while a Codex swarm_wait is outstanding")
+parser.add_argument("--inherit", action="store_true", help="Explicitly inherit the coordinator relay model")
+parser.add_argument("--retry-relay", action="store_true", help="Withhold three native post calls, then wake and retry")
 opt = parser.parse_args()
+if opt.workspace != "inherit" and opt.mode != "builtin":
+    parser.error("--workspace requires --mode builtin")
+if (opt.switch_wait or opt.inherit) and opt.mode != "bare":
+    parser.error("--switch-wait and --inherit require --mode bare")
+if opt.retry_relay and opt.mode != "normal":
+    parser.error("--retry-relay requires --mode normal")
 
 binary = opt.bundle.resolve(strict=True)
 agy_bin = opt.agy.resolve(strict=True)
@@ -50,7 +60,7 @@ if opt.mode == "builtin":
     (project / "fixture.txt").write_text(nonce + "\n")
 
 def snapshot(p: Path):
-    return {str(f.relative_to(p)): f.read_bytes() for f in p.rglob("*") if f.is_file()}
+    return {str(f.relative_to(p)): f.read_bytes() for f in p.rglob("*") if f.is_file() and ".git" not in f.relative_to(p).parts}
 
 before_project = snapshot(project)
 task_marker = "TASK_" + secrets.token_hex(4)
@@ -62,12 +72,14 @@ coord_step = 0
 gemini_step = 0
 relay_calls = 0
 events = []
+stub_errors = []
 codex_in_turn1 = threading.Event()
 allow_codex_finish1 = threading.Event()
 gemini_replied_r1 = threading.Event()
 steer_sent = threading.Event()
 codex_done = threading.Event()
 kill_triggered = threading.Event()
+retry_sent = threading.Event()
 
 def note(tag, **kw):
     with lock:
@@ -134,7 +146,9 @@ def handle_codex_responses(d):
             allow_codex_finish1.wait(15)
             return sse_codex_tool(i, "post_message", {"text": f"@gemini PING {ping_num}"})
         if i == 2:
-            # Finish turn 1 so coordinator can switch model via swarm(action="model") before turn 2!
+            if opt.switch_wait:
+                return sse_codex_tool(i, "swarm_wait", {"since": 2, "mentions_only": True})
+            # Otherwise switch after a clean turn completion.
             return sse_codex_done(i)
         if i == 3:
             assert d.get("model") == "gpt-6.2-sol", f"Expected mid-session switched model gpt-6.2-sol, got {d.get('model')}"
@@ -150,9 +164,20 @@ def handle_codex_responses(d):
     if opt.mode == "builtin":
         if i == 0:
             assert nonce not in all_inp
-            return sse_codex_tool(90, "exec_command", {"cmd": "cat fixture.txt", "login": False})
+            cmd = "cat fixture.txt"
+            if opt.workspace != "inherit":
+                cmd = "pwd && cat fixture.txt && cp fixture.txt worker-only.txt"
+            return sse_codex_tool(90, "exec_command", {"cmd": cmd, "login": False})
         if i == 1:
             assert nonce in last, f"exec_command did not read fixture: {last}"
+            if opt.workspace != "inherit":
+                assert not (project / "worker-only.txt").exists()
+                members = next(home.rglob("members.json"))
+                worker = json.loads(members.read_text())["members"]["codex"]
+                workspace = Path(worker["workspace"]).resolve()
+                assert worker["workspace_mode"] == opt.workspace and workspace != project
+                assert str(workspace) in last and (workspace / "worker-only.txt").read_text().strip() == nonce
+                note("worker_workspace_verified", mode=opt.workspace)
             return sse_codex_tool(91, "read_board", {"since": 0})
         if i == 2:
             return sse_codex_tool(92, "post_message", {"text": f"@gemini NONCE {nonce}"})
@@ -187,6 +212,18 @@ def handle_codex_responses(d):
         if opt.mode in ("resume", "kill"):
             return sse_codex_done(i)
         return sse_codex_tool(i, "swarm_wait", {"since": 3, "mentions_only": True})
+    if opt.retry_relay:
+        # The coordinator's retry mention may wake this turn before the PONG.
+        if i == 3:
+            return sse_codex_tool(i, "read_board", {"since": 2})
+        if i == 4 and f"@codex PONG {ping_num + 7}" not in last:
+            assert "retry the unsent post" in last
+            return sse_codex_tool(i, "swarm_wait", {"since": 4, "mentions_only": True})
+        if i == 5:
+            return sse_codex_tool(i, "read_board", {"since": 4})
+        assert f"@codex PONG {ping_num + 7}" in all_inp, "missing PONG after retry"
+        codex_done.set()
+        return sse_codex_done(i)
     if i == 3:
         return sse_codex_tool(i, "read_board", {"since": 3})
     if opt.mode == "repeat":
@@ -217,19 +254,25 @@ def handle_gemini_req(body: bytes):
     if not tools:
         return {"text": "E2E Swarm"}
 
-    # Codex relay turns (injected by orchestrator)
-    if "[SWARM_BRIDGE_RELAY]" in raw_txt:
+    # Codex relay / park turns (injected by orchestrator; honor the newest directive in history)
+    relay_pos = raw_txt.rfind("[SWARM_BRIDGE_RELAY]")
+    park_pos = raw_txt.rfind("[SWARM_BRIDGE_PARK]")
+    if relay_pos >= 0 or park_pos >= 0:
+        if park_pos > relay_pos:
+            with lock:
+                relay_calls += 1
+                rc = relay_calls
+            note("codex_park", count=rc)
+            if "swarm_wait" in raw_txt[park_pos:]:
+                return {"functionCall": {"name": "swarm_wait", "args": {"since": 0, "mentions_only": True}}}
+            return {"text": "OK"}
         with lock:
             relay_calls += 1
             rc = relay_calls
         note("codex_relay", count=rc)
+        if opt.retry_relay and rc <= 3:
+            return {"text": "OK"}
         return {"functionCall": {"name": "post_message", "args": {"text": "relay"}}}
-    if "[SWARM_BRIDGE_PARK]" in raw_txt:
-        with lock:
-            relay_calls += 1
-            rc = relay_calls
-        note("codex_park", count=rc)
-        return {"text": "OK"}
 
     # Coordinator (has invoke_subagent)
     if "invoke_subagent" in tools:
@@ -259,7 +302,11 @@ def handle_gemini_req(body: bytes):
         if step == 0:
             return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "gemini", "brief": "Collaborate with @codex on the board."}}}
         if step == 1:
-            return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "brief": task_marker}}}
+            return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "brief": task_marker, "workspace": opt.workspace}}}
+        if opt.retry_relay and "RETRY_UNSENT" in raw_txt and not retry_sent.is_set():
+            assert "unconfirmed board posts" in raw_txt
+            retry_sent.set()
+            return {"functionCall": {"name": "post_message", "args": {"text": "@codex retry the unsent post"}}}
         if opt.mode == "kill" and step == 2:
             # Wait for round 1 exchange then kill codex natively!
             gemini_replied_r1.wait(15)
@@ -328,6 +375,16 @@ class StubServer(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'{"models":[]}')
     def do_POST(self):
+        # The app-server can retry a disconnected response. Never let a retry
+        # hide a failed assertion in this background HTTP handler.
+        try:
+            self.serve_model()
+        except (ConnectionResetError, BrokenPipeError):
+            pass  # A stopped/aborted turn can close its HTTP stream.
+        except Exception as exc:
+            stub_errors.append(repr(exc))
+            self.send_error(400, "offline model assertion failed")
+    def serve_model(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.path.startswith("/v1/responses"):
             payload = handle_codex_responses(json.loads(body))
@@ -398,6 +455,8 @@ elif opt.mode == "tokens":
     argv += ["--max-codex-tokens", "40"]
 elif opt.mode == "limit":
     argv += ["--max-tools", "1"]
+if opt.workspace != "inherit":
+    argv += ["--sandbox", "workspace-write"]
 argv.append(task_marker)
 
 daemon_root = root / "daemon"
@@ -416,10 +475,18 @@ env = {
     "BROWSER": "/usr/bin/false",
 }
 
+if opt.workspace != "inherit":
+    for args in (["init", "-b", "main"], ["add", "fixture.txt"],
+                 ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "test fixture"]):
+        subprocess.run(["git", *args], cwd=project, env=env, check=True)
+
 if opt.mode == "bare":
-    # Install global hooks + skill into isolated HOME (offline test only has fake "Local UI" model, so explicitly pass --relay-model inherit),
-    # then launch BARE `agy` directly!
-    res = subprocess.run([str(binary), "install", "--codex", str(codex_bin), "--relay-model", "inherit"], env=env, capture_output=True, text=True, check=True)
+    install = [str(binary), "install", "--agy", str(agy_bin), "--codex", str(codex_bin)]
+    if opt.inherit:
+        install += ["--relay-model", "inherit"]
+    res = subprocess.run(install, env=env, cwd=project, capture_output=True, text=True, check=True)
+    cfg = json.loads((home / ".gemini/config/agy-codex-swarm.json").read_text())
+    assert (cfg["relay_model"] == "inherit") == opt.inherit
     print(res.stdout.strip(), flush=True)
     argv = [str(agy_bin), "--new-project", "--sandbox", "--model", "Local UI", "-i", f"/swarm {task_marker}"]
 
@@ -436,6 +503,29 @@ def capture(name):
     p = tm("capture-pane", "-p")
     (root / f"{name}.txt").write_text(p)
     return p
+
+def assert_codex_transcript_idle():
+    members_path = next(home.rglob("members.json"))
+    cid = json.loads(members_path.read_text())["members"]["codex"]["conversation_id"]
+    tr_path = cli / "brain" / cid / ".system_generated/logs/transcript.jsonl"
+    assert tr_path.exists(), f"missing codex transcript: {tr_path}"
+    lines = [json.loads(line) for line in tr_path.read_text().splitlines() if line.strip()]
+    results = []
+    for step in reversed(lines):
+        if step.get("type") == "GENERIC":
+            results.insert(0, step)
+            continue
+        assert step.get("type") == "PLANNER_RESPONSE", f"codex transcript ended on {step}"
+        calls = step.get("tool_calls") or []
+        if not calls:
+            assert not results, f"unexpected trailing tool results: {results}"
+            return
+        wait_idx = next((idx for idx, c in enumerate(calls) if c.get("name") == "swarm_wait"), -1)
+        assert wait_idx >= 0 and len(results) >= len(calls) and results[wait_idx].get("status") == "DONE", (
+            f"codex transcript did not end idle (Swarm UI would show working): step={step} results={results}"
+        )
+        return
+    raise AssertionError("empty codex transcript")
 
 import shlex
 runner = root / "run.sh"
@@ -496,6 +586,7 @@ try:
         p_done = capture("done")
         assert "Roster · 3 members, 3 waiting" in p_done, f"Expected 3/3 native waiting:\n{p_done}"
         assert "gpt-6.2-sol (low)" in p_done and "○ waiting" in p_done, f"Expected switched model in Roster:\n{p_done}"
+        assert_codex_transcript_idle()
         note("bare_dynamic_switch_roster_ok")
     elif opt.mode == "kill":
         assert kill_triggered.wait(20), "kill was not triggered"
@@ -525,7 +616,22 @@ try:
         assert any(e["tag"] == "steer_confirmed" for e in events), "steer was not observed by Codex"
         assert any(r.get("event") == "codex_steered" for r in trace_rows()), "missing codex_steered in trace"
     else:
+        if opt.retry_relay:
+            deadline = time.time() + 12
+            while time.time() < deadline and not any(r["event"] == "codex_relay_unconfirmed" for r in trace_rows()):
+                time.sleep(0.1)
+            assert any(r["event"] == "codex_relay_unconfirmed" for r in trace_rows())
+            board = next(home.rglob("board.jsonl"))
+            assert f"PING {ping_num}" not in board.read_text()
+            time.sleep(0.75)
+            if "Roster ·" in tm("capture-pane", "-p"):
+                tm("send-keys", "q")
+                time.sleep(0.25)
+            tm("send-keys", "-l", "RETRY_UNSENT")
+            tm("send-keys", "Enter")
         assert codex_done.wait(25), f"codex did not finish:\n{capture('fail_done')}"
+        if opt.retry_relay:
+            assert retry_sent.is_set() and board.read_text().count(f"PING {ping_num}") == 1
         time.sleep(2.0)
         p_done = capture("done")
         if "Roster ·" not in p_done:
@@ -538,8 +644,11 @@ try:
         if opt.mode == "resume":
             assert "[stopped] gpt-5.4" in p_done, f"Expected [stopped] gpt-5.4 after max-turns:\n{p_done}"
             assert any(r.get("event") == "codex_turn_limit" for r in trace_rows()), "missing codex_turn_limit"
+        assert_codex_transcript_idle()
         note("roster_3_of_3_waiting_ok")
 
+    if opt.workspace != "inherit":
+        assert any(e["tag"] == "worker_workspace_verified" for e in events)
     # Exit cleanly via /exit
     if "Roster ·" in tm("capture-pane", "-p"):
         tm("send-keys", "q")
@@ -574,8 +683,11 @@ try:
         mon_data = json.loads(monitor.read_text())
         assert mon_data["state"] == "closed", f"monitor not closed: {mon_data}"
 
+    assert not stub_errors, stub_errors
     print(f"PASS mode={opt.mode} conflict={opt.conflict} relay_calls={relay_calls}", flush=True)
 finally:
     tm("kill-server")
     srv.shutdown()
+    if stub_errors:
+        print("STUB FAILURES", stub_errors, file=sys.stderr)
     shutil.rmtree(root, ignore_errors=True)
