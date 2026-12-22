@@ -110,10 +110,9 @@ func TestBoardStoreReadSyncFallback(t *testing.T) {
 		t.Fatalf("UnreadMention(codex) = %d, want 2", unread)
 	}
 
-	// ReadFor with pending outbox projection.
-	msgs, head := store.ReadFor("codex", 1, 20, nil, []string{"@gemini done"})
-	if head != 3 || len(msgs) != 2 || msgs[0].Seq != 2 || msgs[1].Seq != 3 || msgs[1].Text != "@gemini done" {
-		t.Fatalf("ReadFor projected mismatch: head=%d msgs=%+v", head, msgs)
+	msgs, head := store.ReadFor(1, 20, nil)
+	if head != 2 || len(msgs) != 1 || msgs[0].Seq != 2 {
+		t.Fatalf("committed page mismatch: head=%d msgs=%+v", head, msgs)
 	}
 
 	// SyncMember updates model + last_read_seq while preserving unknown fields.
@@ -143,15 +142,25 @@ func TestBoardStoreReadSyncFallback(t *testing.T) {
 		t.Fatalf("UnreadMention after sync = %d, want 0", unread)
 	}
 
-	// AppendFallback writes exact native board.jsonl format.
-	appended, err := store.AppendFallback("codex", "@gemini fallback message")
+}
+
+// Only the native agy filestore writes posts in production. This helper seeds
+// committed posts for tests that don't run a native CLI.
+func seedPost(t *testing.T, store *BoardStore, agent, text string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(store.Dir(), "board.jsonl"), os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if appended.Seq != 3 || appended.RequestID == "" || len(appended.Time) != len(boardTimeLayout) {
-		t.Fatalf("unexpected fallback record: %+v", appended)
+	msg := BoardMessage{Agent: agent, Text: text, Seq: store.Head() + 1}
+	_, err = f.WriteString(jsonString(msg) + "\n")
+	if closeErr := f.Close(); closeErr != nil {
+		t.Fatal(closeErr)
 	}
-	if store.Head() != 3 || store.UnreadMention("gemini") != 3 {
-		t.Fatalf("head=%d unread_gemini=%d", store.Head(), store.UnreadMention("gemini"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refresh(); err != nil {
+		t.Fatal(err)
 	}
 }

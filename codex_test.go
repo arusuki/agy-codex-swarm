@@ -185,10 +185,7 @@ func TestCodexClientWaitAndResume(t *testing.T) {
 	}
 
 	// Simulate Gemini replying on board.
-	_, err := store.AppendFallback("gemini", "@codex round 2")
-	if err != nil {
-		t.Fatal(err)
-	}
+	seedPost(t, store, "gemini", "@codex round 2")
 
 	// Second call resumes the SAME paused swarm_wait inside Turn 1 (still turns == 1)!
 	outbox2, _, _, notice2 := c.RunOrResumeTurn(ctx)

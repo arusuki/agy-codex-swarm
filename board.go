@@ -324,32 +324,13 @@ func (s *BoardStore) Messages() []BoardMessage {
 	return out
 }
 
-// ReadFor returns messages matching native read_board semantics, appending any
-// pending local outbox messages for the calling agent as projected entries so
-// same-turn read_board calls stay self-consistent.
-func (s *BoardStore) ReadFor(agent string, since int64, limit int, seqs []int64, pendingOutbox []string) ([]BoardMessage, int64) {
-	s.mu.RLock()
-	all := make([]BoardMessage, len(s.messages), len(s.messages)+len(pendingOutbox))
-	copy(all, s.messages)
-	s.mu.RUnlock()
-
+// ReadFor only returns committed native posts. Unsent messages have no native sequence.
+func (s *BoardStore) ReadFor(since int64, limit int, seqs []int64) ([]BoardMessage, int64) {
+	all := s.Messages()
 	var head int64
 	for _, m := range all {
-		if m.Seq > head {
-			head = m.Seq
-		}
+		head = max(head, m.Seq)
 	}
-	nowStr := time.Now().Format(boardTimeLayout)
-	for _, text := range pendingOutbox {
-		head++
-		all = append(all, BoardMessage{
-			Seq:   head,
-			Agent: agent,
-			Text:  text,
-			Time:  nowStr,
-		})
-	}
-
 	if len(seqs) > 0 {
 		want := make(map[int64]bool, len(seqs))
 		for _, q := range seqs {
