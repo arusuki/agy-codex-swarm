@@ -117,16 +117,22 @@ func bridgeUnavailable(ev HookEvent, out io.Writer) error {
 // never give a previously registered relay worker unrestricted native tools.
 func workerMarker(dir, cid string) string { return filepath.Join(dir, "worker-"+cid) }
 
-func unavailableWorker(ev HookEvent, out io.Writer) error {
-	var response obj
+func disconnectedWorkerResponse(ev HookEvent) (obj, bool) {
 	switch ev.Event {
 	case "PreToolUse":
-		response = obj{"decision": "deny", "reason": "Codex worker disconnected. No native tools may run as this worker."}
+		return obj{"decision": "deny", "reason": "Codex worker disconnected. No native tools may run as this worker."}, true
 	case "PreInvocation":
-		response = textParkPromptResponse("Codex worker disconnected.")
+		return textParkPromptResponse("Codex worker disconnected."), true
 	case "PostInvocation":
-		response = obj{"terminationBehavior": "terminate"}
+		return obj{"terminationBehavior": "terminate"}, true
 	default:
+		return nil, false
+	}
+}
+
+func unavailableWorker(ev HookEvent, out io.Writer) error {
+	response, ok := disconnectedWorkerResponse(ev)
+	if !ok {
 		return nil
 	}
 	return json.NewEncoder(out).Encode(response)
@@ -234,39 +240,59 @@ func runAutoHookClient(in io.Reader, out io.Writer) error {
 
 	root := daemonRootDir()
 
-	// Fast O(1) lookup for already-known swarm conversations (coordinator, gemini, codex*).
+	// On a quick --conversation restart the previous daemon can still be
+	// waiting for its next parent-PID poll. Let it release its directory first.
 	if meta, ok := lookupDaemonByCID(root, ev.ConversationID); ok {
-		return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+		if meta.AgyPID <= 1 || pidAlive(meta.AgyPID) {
+			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for pidAlive(meta.DaemonPID) {
+			if time.Now().After(deadline) {
+				if _, err := os.Stat(workerMarker(filepath.Dir(meta.KeyFile), ev.ConversationID)); err == nil {
+					return unavailableWorker(ev, out)
+				}
+				return bridgeUnavailable(ev, out)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	} else if meta.KeyFile != "" {
 		return unavailableWorker(ev, out)
 	}
 
-	// Lazily spawn a per-swarm daemon on the first Codex-relevant swarm call!
-	if ev.Event == "PreToolUse" && ev.ToolCall.Name == "swarm" {
+	// New members may run their first hook before the coordinator receives
+	// PostToolUse. Resolve them against the live native roster first.
+	if ev.Event == "SessionStart" || ev.Event == "PreInvocation" || ev.Event == "PreToolUse" || ev.Event == "PostToolUse" {
 		if meta, ok := discoverDaemonForMember(root, ev.ConversationID); ok {
 			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
 		}
-		action, _ := ev.ToolCall.Args["action"].(string)
-		name, _ := ev.ToolCall.Args["name"].(string)
-		if action == "models" || (action == "add" && IsCodexMember(name)) {
-			meta, err := ensureDaemonForSwarm(root, ev)
-			if err != nil {
-				return bridgeUnavailable(ev, out)
-			}
-			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
-		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
 		return bridgeUnavailable(ev, out)
 	}
+	if _, err := os.Stat(bindingPath(bindingDir(home), ev.ConversationID)); err == nil {
+		return unavailableWorker(ev, out)
+	}
 
-	// Newly spawned swarm members (codex*, gemini) aren't in by-cid yet on their very first hook.
-	if ev.Event == "SessionStart" || ev.Event == "PreInvocation" || ev.Event == "PostToolUse" {
-		if _, err := os.Stat(root); err != nil {
-			return nil // Zero active daemons on this machine => instant passthrough.
+	// Bind at the coordinator's first add, including a native worker that
+	// may itself add Codex helpers. A resumed coordinator can wake existing
+	// workers by a post alone, before any new swarm(add) or swarm(models).
+	action, _ := ev.ToolCall.Args["action"].(string)
+	start := ev.Event == "PreToolUse" && ev.ToolCall.Name == "swarm" && (action == "models" || action == "add")
+	if !start && (ev.Event == "SessionStart" || ev.Event == "PreInvocation" ||
+		ev.Event == "PreToolUse" && (ev.ToolCall.Name == "post_message" || ev.ToolCall.Name == "swarm")) {
+		artifact := ev.ArtifactDir
+		if artifact == "" {
+			artifact = filepath.Join(home, ".gemini", "antigravity-cli", "brain", ev.ConversationID)
 		}
-		if meta, ok := discoverDaemonForMember(root, ev.ConversationID); ok {
+		_, members, err := readMembersFile(filepath.Join(artifact, ".system_generated", "swarm", "members.json"))
+		start = err == nil && members["coordinator"].ConversationID == ev.ConversationID
+	}
+	if start {
+		if meta, err := ensureDaemonForSwarm(root, ev); err == nil {
 			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
 		}
 	}
-
-	return nil
+	return bridgeUnavailable(ev, out)
 }

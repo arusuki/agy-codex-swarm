@@ -306,17 +306,22 @@ type rpcResult struct {
 // serverRequest/resolved cancellations, dynamic model switching, and mid-turn turn/steer
 // never deadlock.
 type codexClient struct {
-	memberCID  string
-	name       string
-	codexBin   string
-	project    string
-	sandbox    string // empty => follow user's ~/.codex/config.toml
-	maxTurns   int    // 0 => unlimited
-	maxTools   int    // 0 => unlimited
-	maxTokens  int64  // 0 => unlimited
-	board      *BoardStore
-	onNote     func(kind string, attrs ...any)
-	onActivity func(name, state string)
+	rootCID     string
+	bindingPath string
+	bindingMu   sync.Mutex
+	lastBinding workerBinding
+	resumeID    string
+	memberCID   string
+	name        string
+	codexBin    string
+	project     string
+	sandbox     string // empty => follow user's ~/.codex/config.toml
+	maxTurns    int    // 0 => unlimited
+	maxTools    int    // 0 => unlimited
+	maxTokens   int64  // 0 => unlimited
+	board       *BoardStore
+	onNote      func(kind string, attrs ...any)
+	onActivity  func(name, state string)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -339,6 +344,8 @@ type codexClient struct {
 	mu             sync.Mutex
 	model          string // explicit per-worker model (empty => follow ~/.codex/config.toml)
 	effort         string // explicit per-worker reasoning effort (empty => follow config)
+	defaultEffort  string // thread/start setting before any turn-level overrides
+	resetEffort    bool
 	resolvedModel  string // model reported by thread/start when model was empty
 	started        bool
 	stopped        bool
@@ -401,6 +408,9 @@ func newCodexClient(parentCtx context.Context, name string, spec modelSpec, o op
 // Bind every projection to the original conversation, including delayed
 // notifications from a worker that has already been removed.
 func (c *codexClient) syncRoster(label string, seq int64) {
+	if err := c.saveBinding(); err != nil {
+		c.note("worker_binding_save_failed")
+	}
 	if err := c.board.syncMember(c.name, c.memberCID, label, seq); err != nil {
 		c.note("roster_sync_failed")
 	}
@@ -423,6 +433,12 @@ func (c *codexClient) setActivity(state string) {
 // (applied on thread/start if not yet started, or on the very next turn/start on the same thread).
 func (c *codexClient) SetModel(spec modelSpec) {
 	c.mu.Lock()
+	if spec.effort == "" {
+		spec.effort = c.defaultEffort
+	}
+	// turn/start overrides are sticky. With no configured default, explicitly
+	// clear the previous override via the default collaboration mode once.
+	c.resetEffort = spec.effort == "" && (c.effort != "" || c.resetEffort)
 	if c.waitResume != nil && (spec.model != c.model || spec.effort != c.effort) {
 		c.switchPending = true
 	}
@@ -486,9 +502,12 @@ func (c *codexClient) ConsumeSteeredWake(latestMention int64) bool {
 	return false
 }
 
-func (c *codexClient) ensureStarted() error {
+func (c *codexClient) ensureStarted(ctx context.Context) error {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
@@ -517,7 +536,7 @@ func (c *codexClient) ensureStarted() error {
 	}
 	// Stop must either prevent launch or observe the complete process and pipe.
 	c.mu.Lock()
-	if c.stopped || c.ctx.Err() != nil {
+	if c.stopped || c.ctx.Err() != nil || ctx.Err() != nil {
 		c.mu.Unlock()
 		_ = stdin.Close()
 		_ = stdout.Close()
@@ -536,16 +555,17 @@ func (c *codexClient) ensureStarted() error {
 	c.mu.Unlock()
 	go c.readLoop(stdout)
 
-	if err := c.connect(); err != nil {
+	if err := c.connect(ctx); err != nil {
 		c.Stop("Codex connection failed")
 		return err
 	}
 	return nil
 }
 
-func (c *codexClient) connect() error {
-	ctx, cancel := context.WithTimeout(c.ctx, 45*time.Second)
+func (c *codexClient) connect(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)()
 
 	if _, err := c.rpc(ctx, "initialize", obj{
 		"clientInfo":   obj{"name": "agy_codex_swarm", "title": "Antigravity Codex Swarm", "version": "0.3.0"},
@@ -564,9 +584,17 @@ func (c *codexClient) connect() error {
 
 	params := obj{
 		"cwd":                   c.project,
-		"ephemeral":             false,
 		"developerInstructions": codexDeveloperInstructions(c.name),
-		"dynamicTools":          codexDynamicTools(),
+	}
+	method := "thread/start"
+	if c.resumeID != "" {
+		// The server restores the thread's persisted dynamic tools.
+		method = "thread/resume"
+		params["threadId"] = c.resumeID
+		params["excludeTurns"] = true
+	} else {
+		params["ephemeral"] = false
+		params["dynamicTools"] = codexDynamicTools()
 	}
 	// Follow ~/.codex/config.toml unless explicitly overridden!
 	if sandbox != "" {
@@ -576,18 +604,21 @@ func (c *codexClient) connect() error {
 		params["model"] = model
 	}
 
-	res, err := c.rpc(ctx, "thread/start", params)
+	res, err := c.rpc(ctx, method, params)
 	if err != nil {
 		return err
 	}
 	th, _ := res["thread"].(obj)
 	tid, _ := th["id"].(string)
-	if tid == "" {
-		return errors.New("missing Codex thread ID")
+	if tid == "" || c.resumeID != "" && tid != c.resumeID {
+		return errors.New("missing or mismatched Codex thread ID")
 	}
 	resolved, _ := res["model"].(string)
 	c.mu.Lock()
 	c.threadID = tid
+	if c.resumeID == "" {
+		c.defaultEffort, _ = res["reasoningEffort"].(string)
+	}
 	if resolved != "" {
 		c.resolvedModel = resolved
 	}
@@ -602,8 +633,15 @@ func (c *codexClient) connect() error {
 }
 
 func (c *codexClient) send(msg obj) error {
+	return c.sendContext(context.Background(), msg)
+}
+
+func (c *codexClient) sendContext(ctx context.Context, msg obj) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.stdin == nil {
 		return errors.New("codex stdin closed")
 	}
@@ -624,7 +662,7 @@ func (c *codexClient) rpc(ctx context.Context, method string, params obj) (obj, 
 		c.rpcMu.Unlock()
 	}()
 
-	if err := c.send(obj{"id": id, "method": method, "params": params}); err != nil {
+	if err := c.sendContext(ctx, obj{"id": id, "method": method, "params": params}); err != nil {
 		return nil, err
 	}
 	select {
@@ -990,7 +1028,10 @@ func (c *codexClient) RunOrResumeTurn(ctx context.Context) (outbox []string, cov
 	if stopped, _ := c.IsStopped(); stopped {
 		return nil, c.Cursor(), "Codex worker stopped", ""
 	}
-	if err := c.ensureStarted(); err != nil {
+	if err := c.ensureStarted(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, c.Cursor(), "Codex interrupted", ""
+		}
 		c.Stop("Codex startup failed")
 		return nil, c.Cursor(), "Codex startup failed", fmt.Sprintf("@coordinator [codex:%s] failed to start. Check the local Codex installation.", c.name)
 	}
@@ -1009,6 +1050,9 @@ func (c *codexClient) RunOrResumeTurn(ctx context.Context) (outbox []string, cov
 	}
 drained:
 
+	if ctx.Err() != nil {
+		return nil, c.Cursor(), "Codex interrupted", ""
+	}
 	c.mu.Lock()
 	c.summaries = nil
 	resumeCh := c.waitResume
@@ -1019,6 +1063,7 @@ drained:
 	tid := c.threadID
 	turnModel := c.model
 	turnEffort := c.effort
+	resetEffort := c.resetEffort
 	c.mu.Unlock()
 
 	if switchWait {
@@ -1042,7 +1087,7 @@ drained:
 			return nil, c.Cursor(), "Codex stopped: " + reason, fmt.Sprintf("@coordinator [codex:%s] stopped: %s.", c.name, reason)
 		}
 		var prompt string
-		if turns == 0 {
+		if turns == 0 && c.resumeID == "" {
 			prompt = fmt.Sprintf("Start as @%s. Call read_board(since=0), complete your assigned brief in this project, and post your result with post_message.", c.name)
 		} else {
 			prompt = fmt.Sprintf("New swarm message(s) arrived for @%s. Call read_board(since=%d) and handle the new request without repeating previous work.", c.name, curCursor)
@@ -1056,11 +1101,18 @@ drained:
 		}
 		if turnEffort != "" {
 			turnParams["effort"] = turnEffort
+		} else if resetEffort {
+			turnParams["collaborationMode"] = obj{"mode": "default", "settings": obj{
+				"model": turnModel, "reasoning_effort": nil,
+			}}
 		}
 		c.setActivity("working")
 		res, err := c.rpc(ctx, "turn/start", turnParams)
 		if err != nil {
 			if ctx.Err() != nil {
+				// We may have sent turn/start without receiving a turn ID. Never
+				// reuse a process that could be executing an untracked turn.
+				c.Stop("Codex turn/start cancelled")
 				return nil, c.Cursor(), "Codex interrupted", ""
 			}
 			c.Stop("Codex turn/start failed")
@@ -1078,6 +1130,7 @@ drained:
 			c.turnID = turnID
 		}
 		c.switchPending = false
+		c.resetEffort = false
 		c.mu.Unlock()
 		c.note("codex_turn_start", "turn", turnID, "count", turns+1, "model", turnModel, "effort", turnEffort)
 	}

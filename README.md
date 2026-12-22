@@ -2,9 +2,9 @@
 
 在**正常的原生 `agy /swarm`** 中无缝加入 Codex CLI 成员——**直接开 `agy`，敲 `/swarm xxx` 就行**。
 
-- **原生会话**。安装一次后直接启动 agy。首次调用相关 swarm 工具时按需启动守护进程，父 agy 退出后自动清理。
+- **原生会话**。安装一次后直接启动 agy。首次添加成员（包括 Gemini）、查询模型或恢复已有团队时启动守护进程。父 agy 退出后自动清理进程和套接字。
 - **成员协作**。用 Alt+S 查看原生 Roster 和模型标签，按 Enter 打开成员轨迹。支持点名唤醒和执行中的 `turn/steer`。
-- **模型选择**。`swarm(action="models")` 在本局首次请求时查询 Codex 模型。添加成员时可指定模型和推理强度，例如 `gpt-6.3-astra:high`。切换已经停在 `swarm_wait` 的成员时，桥接层中断旧回合，在原线程上使用新模型续接。
+- **模型选择**。`swarm(action="models")` 在本局首次请求时查询 Codex 模型。添加成员时可指定模型和推理强度，例如 `gpt-6.3-astra:high`。切换已经停在 `swarm_wait` 的成员时，桥接层中断旧回合，在原线程上使用新模型续接。切换时省略推理强度会恢复线程启动时的配置，未配置时使用模型默认值。
 
 ## 快速开始（推荐：正常 `agy` 直接用 `/swarm`）
 
@@ -39,7 +39,9 @@ agy
 
 ## 工作区、审批和故障处理
 
-- `workspace="branch"` 或 `"share"` 使用 agy 为该成员创建的目录。目录缺失、指向主项目或与成员 Hook 的 cwd 冲突时停止该成员。默认的 `inherit` 允许使用同一工作目录，请避免多个成员并发编辑同一个文件。
+- `workspace="branch"` 或 `"share"` 使用 agy 为该成员创建的目录。目录缺失、指向主项目或与成员 Hook 的 cwd 冲突时停止该成员。默认的 `inherit` 沿 `added_by` 继承创建者的工作目录。例如，在分支中工作的 Gemini 添加 Codex 助手时，两者共享该分支。请避免并发编辑同一个文件。
+- 安装模式下，`agy --conversation <ID>` 恢复团队后，点名 Codex 成员会通过 `thread/resume` 接回原线程。桥接层在 `~/.gemini/agy-codex-swarm/<成员会话 ID>.json` 保存会话和线程 ID、工作目录、模型、推理强度和已读位置。文件权限为 `0600`，卸载时保留。旧会话缺少记录，或成员身份、工作目录不匹配时，桥接层会停用该成员并提示协调者另取名字添加。
+- 按组名执行 `kill` 会根据原生 Roster 的终止状态和成员会话 ID 回收进程。同名前缀的其他活跃成员可以继续工作。
 - 默认沙箱、模型、推理强度和审批策略由 Codex 配置决定。桥接层没有交互式审批界面，需要用户审批的请求会被拒绝。Codex 的原始 stderr 只在本机内存中缓存，模型提示和共享消息使用简短错误信息。
 - 安装模式要求明确的中继配置。旧版通过省略 `relay_model` 表示继承的安装需要重新运行 `install --relay-model inherit`。配置缺失、损坏或桥接不可用时，新的 Codex 添加和切换请求会被拒绝。只有明确的模型错误才触发候选切换。候选按模型 ID 筛选，未查询实时价格。
 - Codex 的 `post_message` 先返回 `queued`。回合结束或等待时才通过原生发帖获取真实序号和唤醒。连续三次未确认的帖子保留在本局内存，Roster 标为 `[unsent]`。请在退出前重新点名该成员以重试。进程退出后无法恢复未发送队列。
@@ -62,6 +64,7 @@ agy
 | `codex.go` | 异步 `codex app-server --stdio` JSON-RPC 2.0 客户端：支持 `model/list` 动态模型发现、按成员/按 turn 切模型、并发动态工具、`serverRequest/resolved` 取消与 `turn/steer` |
 | `orchestrator.go` | 统一团队状态机与 Hook 编排器：处理 `codex` / `codex-*` 成员的原生 `PreInvocation` 推理、`PreToolUse` 原样中继与 `PostInvocation` 停泊 |
 | `daemon.go` | `install` / `uninstall` / `status` 与按需懒启动的 per-swarm `_daemon`（监听父 `agy` PID，退出即自动清理） |
+| `recovery.go` | 保存和校验每个 Codex 成员的线程绑定，恢复会话时重建已读位置和模型选择 |
 | `hook.go` | `0600` Unix Socket + `0600` 密钥文件鉴权与零字节透传 `_hook` 客户端 |
 | `env.go` & `main.go` | CLI 入口及直接启动模式下的 `--gemini_dir` 零污染覆盖层 |
 
@@ -69,25 +72,32 @@ agy
 
 端到端用例还需要 Python 3 和 tmux。脚本使用临时 HOME、真实 CLI 和本机回环模型桩。工作区用例会在临时 Git 仓库运行 Codex 沙箱命令，需要系统允许启动该沙箱。
 
+以下命令运行 Go 测试（含两个原生契约测试）和全部 22 个端到端场景。`resume` 在同一会话内继续下一回合，`restart` 退出并重新启动 agy，`nested` 由 Gemini 首次添加 Codex 助手。
 
 ```sh
-go vet ./...
-go test -race ./...
-go build -o bin/agy-codex-swarm .
-AGY_OFFLINE_BIN="$(command -v agy)" go test -race -count=1 -run TestContractNativeSwarm .
-# 裸 agy + install + /swarm + 动态选模型/中途切模型端到端验收
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare --switch-wait
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare --inherit
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode normal --retry-relay
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode normal --conflict
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode repeat
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode steer
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin --workspace branch
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin --workspace share
-for mode in kill resume tokens limit
-do
-  python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode "$mode" || break
-done
+(
+  set -e
+  go vet ./...
+  agy_bin="$(command -v agy)"
+  AGY_OFFLINE_BIN="$agy_bin" go test -race -count=1 ./...
+  go build -o bin/agy-codex-swarm .
+  run_swarm_case() {
+    python3 -B tests/offline.py bin/agy-codex-swarm "$agy_bin" --mode "$@"
+  }
+  for mode in bare normal repeat steer kill resume tokens limit restart group-kill
+  do
+    run_swarm_case "$mode"
+  done
+  run_swarm_case bare --switch-wait
+  run_swarm_case bare --inherit
+  run_swarm_case bare --default-effort
+  run_swarm_case bare --switch-wait --default-effort
+  run_swarm_case normal --retry-relay
+  run_swarm_case normal --conflict
+  for workspace in inherit branch share
+  do
+    run_swarm_case builtin --workspace "$workspace"
+    run_swarm_case nested --workspace "$workspace"
+  done
+)
 ```

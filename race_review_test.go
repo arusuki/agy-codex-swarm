@@ -20,7 +20,7 @@ func TestReviewStartStop(t *testing.T) {
 		}
 	})
 	finished := make(chan struct{})
-	go func() { defer close(finished); _ = c.ensureStarted() }()
+	go func() { defer close(finished); _ = c.ensureStarted(t.Context()) }()
 	<-started
 	c.Stop("removed by swarm kill")
 	select {

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,19 +20,21 @@ parser.add_argument("bundle", type=Path)
 parser.add_argument("agy", type=Path)
 parser.add_argument(
     "--mode",
-    choices=["bare", "normal", "repeat", "resume", "steer", "builtin", "kill", "tokens", "limit"],
+    choices=["bare", "normal", "repeat", "resume", "steer", "builtin", "kill", "tokens", "limit",
+             "nested", "restart", "group-kill"],
     default="normal",
 )
 parser.add_argument("--conflict", action="store_true", help="Pre-populate project/.agents to verify zero mutation")
 parser.add_argument("--workspace", choices=["inherit", "branch", "share"], default="inherit")
 parser.add_argument("--switch-wait", action="store_true", help="Switch while a Codex swarm_wait is outstanding")
+parser.add_argument("--default-effort", action="store_true", help="Switch without an effort and check the configured default")
 parser.add_argument("--inherit", action="store_true", help="Explicitly inherit the coordinator relay model")
 parser.add_argument("--retry-relay", action="store_true", help="Withhold three native post calls, then wake and retry")
 opt = parser.parse_args()
-if opt.workspace != "inherit" and opt.mode != "builtin":
-    parser.error("--workspace requires --mode builtin")
-if (opt.switch_wait or opt.inherit) and opt.mode != "bare":
-    parser.error("--switch-wait and --inherit require --mode bare")
+if opt.workspace != "inherit" and opt.mode not in ("builtin", "nested"):
+    parser.error("--workspace requires --mode builtin or nested")
+if (opt.switch_wait or opt.inherit or opt.default_effort) and opt.mode != "bare":
+    parser.error("--switch-wait, --default-effort and --inherit require --mode bare")
 if opt.retry_relay and opt.mode != "normal":
     parser.error("--retry-relay requires --mode normal")
 
@@ -56,7 +59,7 @@ if opt.conflict:
     (project / ".agents/mcp_config.json").write_text("{ }\n")
 
 nonce = secrets.token_hex(12)
-if opt.mode == "builtin":
+if opt.mode in ("builtin", "nested"):
     (project / "fixture.txt").write_text(nonce + "\n")
 
 def snapshot(p: Path):
@@ -80,6 +83,34 @@ steer_sent = threading.Event()
 codex_done = threading.Event()
 kill_triggered = threading.Event()
 retry_sent = threading.Event()
+restarted = threading.Event()
+print_mode = opt.mode in ("nested", "group-kill", "restart")
+switch_model = "gpt-6.2-sol" if opt.default_effort else "gpt-6.2-sol:low"
+
+def wait_until(predicate, message, timeout=12):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError(message)
+        time.sleep(0.05)
+
+def roster():
+    path = next((cli / "brain").glob("*/.system_generated/swarm/members.json"), None)
+    return json.loads(path.read_text())["members"] if path else {}
+
+def parked(*names):
+    members = roster()
+    return all(members.get(name, {}).get("wake_mode") == "mentions" for name in names)
+
+def worker_pids():
+    return [int(pid) for pid in (root / "pids").read_text().split()]
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
 
 def note(tag, **kw):
     with lock:
@@ -161,7 +192,31 @@ def handle_codex_responses(d):
         codex_done.set()
         return sse_codex_done(i)
 
-    if opt.mode == "builtin":
+    if opt.mode == "restart":
+        assert d["model"] == "gpt-6.3-astra" and d["reasoning"]["effort"] == "high"
+        if i == 0:
+            return sse_codex_tool(i, "read_board", {"since": 0})
+        if i == 1:
+            assert task_marker in last
+            return sse_codex_done(i)
+        if i == 2:
+            assert restarted.is_set() and task_marker in all_inp, "lost original Codex history"
+            assert "read_board(since=1)" in all_inp, "lost board cursor"
+            return sse_codex_tool(i, "read_board", {"since": 1})
+        if i == 3:
+            assert "WAKE_AFTER_RESTART" in last, last
+            return sse_codex_tool(i, "post_message", {"text": "RESTORED_BY_CODEX"})
+        codex_done.set()
+        return sse_codex_done(i)
+
+    if opt.mode == "group-kill":
+        if not outputs:
+            return sse_codex_tool(i, "read_board", {"since": 0})
+        return sse_codex_tool(i, "swarm_wait", {"since": 1, "mentions_only": True})
+
+    if opt.mode in ("builtin", "nested"):
+        if opt.mode == "nested":
+            assert d["model"] == "gpt-5.4" and d["reasoning"]["effort"] == "high"
         if i == 0:
             assert nonce not in all_inp
             cmd = "cat fixture.txt"
@@ -173,7 +228,8 @@ def handle_codex_responses(d):
             if opt.workspace != "inherit":
                 assert not (project / "worker-only.txt").exists()
                 members = next(home.rglob("members.json"))
-                worker = json.loads(members.read_text())["members"]["codex"]
+                owner = "gemini" if opt.mode == "nested" else "codex"
+                worker = json.loads(members.read_text())["members"][owner]
                 workspace = Path(worker["workspace"]).resolve()
                 assert worker["workspace_mode"] == opt.workspace and workspace != project
                 assert str(workspace) in last and (workspace / "worker-only.txt").read_text().strip() == nonce
@@ -280,6 +336,32 @@ def handle_gemini_req(body: bytes):
             step = coord_step
             coord_step += 1
         note("coord_llm", step=step)
+        if opt.mode == "restart":
+            if step == 0:
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "model": "gpt-6.3-astra:high", "brief": task_marker}}}
+            if restarted.is_set() and step == 2:
+                return {"functionCall": {"name": "post_message", "args": {"text": "@codex WAKE_AFTER_RESTART"}}}
+            if restarted.is_set():
+                assert codex_done.wait(12), "Codex did not resume"
+            wait_until(lambda: parked("codex"), "Codex did not park")
+            return {"text": "Restart check done."}
+        if opt.mode == "nested":
+            if step == 0:
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "gemini", "brief": "Add a helper", "workspace": opt.workspace}}}
+            assert codex_done.wait(12), "Nested Codex never finished"
+            wait_until(lambda: parked("codex-helper"), "Nested worker did not park")
+            return {"text": "Helper finished."}
+        if opt.mode == "group-kill":
+            if step == 0:
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex-team", "n": 2, "brief": task_marker}}}
+            if step == 1:
+                wait_until(lambda: parked("codex-team-1", "codex-team-2"), "group did not park")
+                assert len(worker_pids()) == 2 and all(map(alive, worker_pids()))
+                return {"functionCall": {"name": "swarm", "args": {"action": "kill", "name": "codex-team"}}}
+            wait_until(lambda: not any(map(alive, worker_pids())), "Codex processes survived group kill")
+            assert all(roster()[f"codex-team-{n}"]["killed"] for n in (1, 2))
+            kill_triggered.set()
+            return {"text": "Group removed."}
         if opt.mode == "bare":
             if step == 0:
                 return {"functionCall": {"name": "swarm", "args": {"action": "models"}}}
@@ -293,7 +375,7 @@ def handle_gemini_req(body: bytes):
                 return {"text": "Bare swarm team started with dynamic Codex model."}
             if step == 4:
                 # Mid-session user asks to switch Codex model & ping Codex!
-                return {"functionCall": {"name": "swarm", "args": {"action": "model", "name": "codex", "model": "gpt-6.2-sol:low"}}}
+                return {"functionCall": {"name": "swarm", "args": {"action": "model", "name": "codex", "model": switch_model}}}
             if step == 5:
                 if "post_message" in tools:
                     return {"functionCall": {"name": "post_message", "args": {"text": "@codex Now check again with your new model"}}}
@@ -320,6 +402,10 @@ def handle_gemini_req(body: bytes):
         gstep = gemini_step
         gemini_step += 1
     note("gemini_llm", step=gstep)
+    if opt.mode == "nested":
+        if gstep == 0:
+            return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex-helper", "model": "gpt-5.4:high", "brief": task_marker}}}
+        return {"text": "OK"}
 
     if opt.mode == "steer":
         if gstep == 0:
@@ -427,6 +513,7 @@ url = f"http://{addr}"
 (cxhome / "config.toml").write_text(f'''
 model = "gpt-5.4"
 model_provider = "offline"
+{ 'model_reasoning_effort = "low"' if opt.default_effort else '' }
 [model_providers.offline]
 name = "Local"
 base_url = "{url}/v1"
@@ -480,8 +567,15 @@ if opt.workspace != "inherit":
                  ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "test fixture"]):
         subprocess.run(["git", *args], cwd=project, env=env, check=True)
 
-if opt.mode == "bare":
+if opt.mode == "bare" or print_mode:
+    if opt.mode == "group-kill":
+        wrapper = root / "codex.sh"
+        wrapper.write_text(f'#!/bin/sh\necho $$ >> {shlex.quote(str(root / "pids"))}\nexec {shlex.quote(str(codex_bin))} "$@"\n')
+        wrapper.chmod(0o700)
+        codex_bin = wrapper
     install = [str(binary), "install", "--agy", str(agy_bin), "--codex", str(codex_bin)]
+    if opt.workspace != "inherit":
+        install += ["--sandbox", "workspace-write"]
     if opt.inherit:
         install += ["--relay-model", "inherit"]
     res = subprocess.run(install, env=env, cwd=project, capture_output=True, text=True, check=True)
@@ -489,6 +583,42 @@ if opt.mode == "bare":
     assert (cfg["relay_model"] == "inherit") == opt.inherit
     print(res.stdout.strip(), flush=True)
     argv = [str(agy_bin), "--new-project", "--sandbox", "--model", "Local UI", "-i", f"/swarm {task_marker}"]
+
+def check_daemon_cleanup():
+    wait_until(lambda: not any(p.name != "by-cid" for p in daemon_root.glob("*")), "daemon leaked after agy exited", 6)
+    note("auto_daemon_cleaned_up_ok")
+
+def run_print(*args):
+    result = subprocess.run([str(agy_bin), *args, "--sandbox", "--model", "Local UI",
+                             "--print-timeout", "30s", "--print", "/swarm offline test"],
+                            cwd=project, env=env, capture_output=True, text=True, timeout=40)
+    assert not stub_errors, stub_errors
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    check_daemon_cleanup()
+
+if print_mode:
+    try:
+        run_print("--new-project")
+        if opt.mode == "restart":
+            assert codex_gen == 2
+            restarted.set()
+            run_print("--conversation", roster()["coordinator"]["conversation_id"])
+            assert len(list(cxhome.rglob("rollout-*.jsonl"))) == 1, "a new thread was started"
+        if opt.mode == "group-kill":
+            assert kill_triggered.is_set()
+        else:
+            board = next((cli / "brain").glob("*/.system_generated/swarm/board.jsonl"))
+            posts = [(m["agent"], m["text"]) for m in map(json.loads, board.read_text().splitlines())]
+            expected = ("codex", "RESTORED_BY_CODEX") if opt.mode == "restart" else ("codex-helper", f"@gemini NONCE {nonce}")
+            assert posts.count(expected) == 1, posts
+            if opt.mode == "nested":
+                assert roster()["codex-helper"]["added_by"] == "gemini"
+        assert snapshot(project) == before_project
+        print(f"PASS mode={opt.mode} workspace={opt.workspace}", flush=True)
+    finally:
+        srv.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
+    sys.exit(0)
 
 tc = ["tmux", "-f", "/dev/null", "-S", str(root / "tmux.sock")]
 def tm(*a):
@@ -527,7 +657,6 @@ def assert_codex_transcript_idle():
         return
     raise AssertionError("empty codex transcript")
 
-import shlex
 runner = root / "run.sh"
 runner.write_text(f"#!/bin/sh\n{' '.join(shlex.quote(a) for a in argv)}\necho $? > {shlex.quote(str(root / 'exit'))}\n")
 runner.chmod(0o700)
@@ -575,7 +704,7 @@ try:
         if "Roster ·" in tm("capture-pane", "-p"):
             tm("send-keys", "q")
             time.sleep(0.3)
-        tm("send-keys", "-l", "Switch codex to gpt-6.2-sol:low and ping @codex")
+        tm("send-keys", "-l", f"Switch codex to {switch_model} and ping @codex")
         tm("send-keys", "Enter")
         assert codex_done.wait(25), f"bare mode round 2 did not finish:\n{capture('fail_bare_r2')}"
         assert any(e["tag"] == "codex_models_discovered" for e in events), "model/list not injected"
@@ -668,15 +797,7 @@ try:
     assert snapshot(project) == before_project, "PROJECT DIRECTORY WAS MODIFIED!"
     if opt.mode == "bare":
         # Verify auto-spawned daemon exited cleanly & removed its socket directory after bare agy exited!
-        deadline = time.time() + 6
-        while time.time() < deadline:
-            leftovers = [p for p in daemon_root.iterdir() if p.name != "by-cid"] if daemon_root.exists() else []
-            if not leftovers:
-                break
-            time.sleep(0.25)
-        leftovers = [p for p in daemon_root.iterdir() if p.name != "by-cid"] if daemon_root.exists() else []
-        assert not leftovers, f"Auto-daemon leaked after bare agy exited: {leftovers}"
-        note("auto_daemon_cleaned_up_ok")
+        check_daemon_cleanup()
     else:
         # Verify monitor file finalized to closed with 0600 permissions
         assert (monitor.stat().st_mode & 0o777) == 0o600

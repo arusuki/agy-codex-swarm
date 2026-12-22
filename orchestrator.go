@@ -93,15 +93,17 @@ type MonitorReport struct {
 // Orchestrator is the unified Go state machine coordinating native agy hooks,
 // the native swarm board files, dynamic Codex workers/models, and local monitoring.
 type Orchestrator struct {
-	opts       options
-	ctx        context.Context
-	cancel     context.CancelCauseFunc
-	stateDir   string
-	brainDir   string
-	board      *BoardStore
-	traceFile  *os.File
-	traceMu    sync.Mutex
-	monitorInf os.FileInfo
+	opts         options
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	stateDir     string
+	bindingDir   string
+	disconnected map[string]bool // CIDs that failed validation before the server started
+	brainDir     string
+	board        *BoardStore
+	traceFile    *os.File
+	traceMu      sync.Mutex
+	monitorInf   os.FileInfo
 
 	mu               sync.Mutex
 	rootCID          string
@@ -295,6 +297,12 @@ func workerProject(m MemberSnapshot, parent, cwd string) (string, error) {
 		return "", fmt.Errorf("unknown native workspace mode")
 	}
 	if !isolated && m.Workspace == "" {
+		if cwd != "" {
+			actual, err := realDir(cwd)
+			if err != nil || actual != parent {
+				return "", fmt.Errorf("worker cwd disagrees with inherited workspace")
+			}
+		}
 		return parent, nil
 	}
 	if !filepath.IsAbs(m.Workspace) {
@@ -319,6 +327,37 @@ func workerProject(m MemberSnapshot, parent, cwd string) (string, error) {
 	return dir, nil
 }
 
+// An inherit worker uses the adding member's checkout, which can itself
+// be inherited. Never substitute the coordinator's cwd for a missing owner.
+func (o *Orchestrator) memberProject(m MemberSnapshot, cwd string) (string, error) {
+	parent := o.opts.project
+	if m.AddedBy != "" && m.AddedBy != "coordinator" {
+		members := o.board.Members()
+		seen := map[string]bool{m.Name: true}
+		for owner := m.AddedBy; owner != "" && owner != "coordinator"; {
+			creator, ok := members[owner]
+			if !ok || seen[owner] || creator.IsKilled() {
+				return "", fmt.Errorf("invalid workspace owner")
+			}
+			seen[owner] = true
+			if creator.Workspace != "" || (creator.WorkspaceMode != "inherit" && creator.WorkspaceMode != "") {
+				dir, err := workerProject(creator, parent, "")
+				if err != nil {
+					return "", err
+				}
+				parent = dir
+				break
+			}
+			owner = creator.AddedBy
+		}
+	}
+	dir, err := workerProject(m, parent, cwd)
+	if err == nil && (m.WorkspaceMode == "branch" || m.WorkspaceMode == "share") && dir == o.opts.project {
+		return "", fmt.Errorf("isolated workspace points at the coordinator")
+	}
+	return dir, err
+}
+
 func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -327,7 +366,7 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	}
 	m, _ := o.board.Member(name)
 	opts := o.opts
-	opts.project, _ = workerProject(m, opts.project, "")
+	opts.project, _ = o.memberProject(m, "")
 	spec, ok := o.workerModels[name]
 	if !ok {
 		if prefix, copy := copyGroupPrefix(name); copy {
@@ -347,6 +386,10 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 		o.mu.Unlock()
 	})
 	s := &codexSlot{name: name, client: client, phase: phaseIdle}
+	if o.bindingDir != "" && uuidPattern.MatchString(m.ConversationID) {
+		client.bindingPath = bindingPath(o.bindingDir, m.ConversationID)
+		client.rootCID = o.rootCID
+	}
 	if o.stateDir != "" && uuidPattern.MatchString(m.ConversationID) {
 		if err := atomicWriteFile(workerMarker(o.stateDir, m.ConversationID), nil); err != nil {
 			o.Note("worker_registration_failed", "worker", name)
@@ -410,12 +453,16 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 		return nil, false
 	}
 
+	if o.disconnected[ev.ConversationID] {
+		return disconnectedWorkerResponse(ev)
+	}
+
 	if IsCodexMember(role) && (ev.Event == "SessionStart" || ev.Event == "PreInvocation") {
 		// Always check the current native identity before a process can start.
 		err := o.board.Refresh()
 		m, found := o.board.Member(role)
 		slot := o.getOrCreateCodexSlot(role)
-		dir, dirErr := workerProject(m, o.opts.project, ev.Cwd)
+		dir, dirErr := o.memberProject(m, ev.Cwd)
 		if err != nil || !found || m.IsKilled() || m.ConversationID != ev.ConversationID || slot.client.memberCID != m.ConversationID || dirErr != nil || dir != slot.client.project {
 			slot.client.Stop("worker workspace or identity unavailable")
 			slot.mu.Lock()
@@ -688,12 +735,7 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 			}
 		case "kill":
 			if ev.Error == "" && IsCodexMember(name) {
-				o.mu.Lock()
-				slot := o.codexSlots[name]
-				o.mu.Unlock()
-				if slot != nil {
-					slot.client.Stop("removed by swarm kill")
-				}
+				o.stopKilledMembers()
 			}
 		case "add", "model":
 			o.finishModelRequest(ev)
@@ -704,6 +746,25 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 	}
 	o.publishMonitor(time.Now())
 	return nil, false
+}
+
+// Native group kills update the individual roster entries, not a slot with
+// the group name. Do not infer membership from a shared name prefix.
+func (o *Orchestrator) stopKilledMembers() {
+	members := o.board.Members()
+	o.mu.Lock()
+	var killed []*codexClient
+	for name, slot := range o.codexSlots {
+		if m, ok := members[name]; ok && m.IsKilled() && m.ConversationID == slot.client.memberCID {
+			killed = append(killed, slot.client)
+		}
+	}
+	o.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, client := range killed {
+		wg.Go(func() { client.Stop("removed by swarm kill") })
+	}
+	wg.Wait()
 }
 
 // handleRelayModelError never silently falls back to inheriting an expensive

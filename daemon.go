@@ -467,7 +467,14 @@ func runDaemon(args []string) error {
 	brainDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
 	orch := NewOrchestrator(ctx, cancel, opts, brainDir, nil)
 	orch.stateDir = dir
+	orch.bindingDir = bindingDir(home)
+	if err := ensurePrivateDir(orch.bindingDir); err != nil {
+		return err
+	}
 	orch.BindCoordinator(rootCID, artifactDir)
+	if err := orch.restoreWorkers(); err != nil {
+		return err
+	}
 
 	srv, err := startHookServer(sockPath, key, orch.HandleHook)
 	if err != nil {
@@ -475,10 +482,6 @@ func runDaemon(args []string) error {
 	}
 
 	shortID := filepath.Base(dir)
-	swarmDir := filepath.Join(brainDir, rootCID, ".system_generated", "swarm")
-	if artifactDir != "" {
-		swarmDir = filepath.Join(artifactDir, ".system_generated", "swarm")
-	}
 	meta := daemonMeta{
 		RootCID:   rootCID,
 		ShortID:   shortID,
@@ -487,7 +490,7 @@ func runDaemon(args []string) error {
 		Socket:    sockPath,
 		KeyFile:   keyFile,
 		Project:   project,
-		SwarmDir:  swarmDir,
+		SwarmDir:  orch.board.Dir(),
 	}
 	if err := atomicWriteFile(filepath.Join(dir, "meta.json"), []byte(jsonString(meta)+"\n")); err != nil {
 		srv.Close()

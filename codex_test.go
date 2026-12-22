@@ -58,6 +58,14 @@ func TestHelperCodexAppServer(t *testing.T) {
 				}})
 			}
 		case "turn/start":
+			if mode == "record_start" || mode == "hold_start" {
+				if err := os.WriteFile("turn-started", []byte("started"), 0600); err != nil {
+					os.Exit(1)
+				}
+				if mode == "hold_start" {
+					continue
+				}
+			}
 			turnCount++
 			activeTurn = fmt.Sprintf("turn_%d", turnCount)
 			send(obj{"id": id, "result": obj{"turn": obj{"id": activeTurn}}})
