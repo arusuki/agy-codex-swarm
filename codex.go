@@ -306,6 +306,7 @@ type rpcResult struct {
 // serverRequest/resolved cancellations, dynamic model switching, and mid-turn turn/steer
 // never deadlock.
 type codexClient struct {
+	memberCID  string
 	name       string
 	codexBin   string
 	project    string
@@ -357,6 +358,7 @@ type codexClient struct {
 
 func newCodexClient(parentCtx context.Context, name string, spec modelSpec, o options, board *BoardStore, onNote func(string, ...any), onActivity func(string, string)) *codexClient {
 	ctx, cancel := context.WithCancel(parentCtx)
+	member, _ := board.Member(name)
 	m := spec.model
 	e := spec.effort
 	if m == "" && o.codexModel != "" {
@@ -367,6 +369,7 @@ func newCodexClient(parentCtx context.Context, name string, spec modelSpec, o op
 		}
 	}
 	return &codexClient{
+		memberCID:  member.ConversationID,
 		name:       name,
 		codexBin:   o.codex,
 		project:    o.project,
@@ -386,6 +389,14 @@ func newCodexClient(parentCtx context.Context, name string, spec modelSpec, o op
 		model:      m,
 		effort:     e,
 		pauseCh:    make(chan turnPause, 8),
+	}
+}
+
+// Bind every projection to the original conversation, including delayed
+// notifications from a worker that has already been removed.
+func (c *codexClient) syncRoster(label string, seq int64) {
+	if err := c.board.syncMember(c.name, c.memberCID, label, seq); err != nil {
+		c.note("roster_sync_failed")
 	}
 }
 
@@ -558,7 +569,7 @@ func (c *codexClient) connect() error {
 	}
 	c.mu.Unlock()
 	c.note("codex_thread", "thread", tid, "model", resolved)
-	_ = c.board.SyncMember(c.name, c.ModelLabel(), 0)
+	c.syncRoster(c.ModelLabel(), 0)
 	_, _ = c.rpc(ctx, "thread/name/set", obj{
 		"threadId": tid,
 		"name":     "🐝 Swarm · " + filepath.Base(c.project) + " · " + c.name,

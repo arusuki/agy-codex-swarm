@@ -47,6 +47,9 @@ func setupOrchestrator(t *testing.T, opts options) (*Orchestrator, string) {
 	}
 	o := NewOrchestrator(ctx, cancel, opts, brain, nil)
 	o.HandleHook(ctx, HookEvent{Event: "SessionStart", ConversationID: testCoordID, ArtifactDir: filepath.Join(brain, testCoordID)})
+	if err := o.board.Refresh(); err != nil {
+		t.Fatal(err)
+	}
 	return o, swarmDir
 }
 

@@ -77,6 +77,7 @@ func TestBoardStoreReadSyncFallback(t *testing.T) {
 				"wake_mode":       "mentions",
 				"last_read_seq":   1,
 				"agy_internal":    "preserve-this",
+				"applied_model":   "relay-id", "desired_model": "relay-id",
 			},
 			"gemini": obj{
 				"conversation_id": "33333333-3333-4333-8333-333333333333",
@@ -135,7 +136,7 @@ func TestBoardStoreReadSyncFallback(t *testing.T) {
 		t.Fatalf("lost top-level unknown field: %v", after)
 	}
 	c := after["members"].(map[string]any)["codex"].(map[string]any)
-	if c["model"] != "gpt-5.4" || c["applied_model"] != "gpt-5.4" || c["last_read_seq"] != float64(2) || c["agy_internal"] != "preserve-this" {
+	if c["model"] != "gpt-5.4" || c["applied_model"] != "relay-id" || c["desired_model"] != "relay-id" || c["last_read_seq"] != float64(2) || c["agy_internal"] != "preserve-this" {
 		t.Fatalf("unexpected codex member after sync: %v", c)
 	}
 	if unread := store.UnreadMention("codex"); unread != 0 {

@@ -311,7 +311,7 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 	case "SessionStart":
 		if IsCodexMember(role) {
 			slot := o.getOrCreateCodexSlot(role)
-			_ = o.board.SyncMember(role, slot.client.ModelLabel(), 0)
+			slot.client.syncRoster(slot.client.ModelLabel(), 0)
 		} else {
 			o.setMemberActivity(role, "working")
 		}
@@ -641,7 +641,7 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	slot.mu.Unlock()
 
 	o.setMemberActivity(role, "working")
-	_ = o.board.SyncMember(role, slot.client.ModelLabel(), 0)
+	slot.client.syncRoster(slot.client.ModelLabel(), 0)
 	o.publishMonitor(time.Now())
 
 	outbox, coveredSeq, summary, stoppedNotice := slot.client.RunOrResumeTurn(ctx)

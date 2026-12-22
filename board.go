@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -128,6 +129,8 @@ func MatchesMention(text, memberName string) bool {
 // BoardStore is a lightweight, thread-safe Go state machine synchronized with
 // the active agy session's native swarm directory (.system_generated/swarm).
 type BoardStore struct {
+	// Serialize snapshot publication, including concurrent refreshes from hooks.
+	ioMu     sync.Mutex
 	mu       sync.RWMutex
 	dir      string
 	title    string
@@ -159,6 +162,12 @@ func (s *BoardStore) Dir() string {
 // Refresh reloads board.jsonl and members.json from disk with bounded retries
 // to tolerate concurrent atomic renames by agy's filestore.
 func (s *BoardStore) Refresh() error {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	return s.refresh()
+}
+
+func (s *BoardStore) refresh() error {
 	s.mu.RLock()
 	dir := s.dir
 	s.mu.RUnlock()
@@ -421,9 +430,14 @@ func (s *BoardStore) MentionedCodexSince(sinceSeq int64) map[string][]BoardMessa
 // SyncMember safely updates a member's model labels and/or last_read_seq in
 // members.json while preserving every other field written by agy.
 func (s *BoardStore) SyncMember(name, modelLabel string, minLastReadSeq int64) error {
-	s.mu.RLock()
-	dir := s.dir
-	s.mu.RUnlock()
+	member, _ := s.Member(name)
+	return s.syncMember(name, member.ConversationID, modelLabel, minLastReadSeq)
+}
+
+func (s *BoardStore) syncMember(name, cid, modelLabel string, minLastReadSeq int64) error {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	dir := s.Dir()
 	if dir == "" {
 		return nil
 	}
@@ -432,17 +446,28 @@ func (s *BoardStore) SyncMember(name, modelLabel string, minLastReadSeq int64) e
 		if attempt > 0 {
 			time.Sleep(time.Duration(15<<uint(attempt-1)) * time.Millisecond)
 		}
-		if err := syncMemberOnce(dir, name, modelLabel, minLastReadSeq); err != nil {
+		if err := syncMemberOnce(dir, name, cid, modelLabel, minLastReadSeq); err != nil {
 			lastErr = err
 			continue
 		}
-		_ = s.Refresh()
-		return nil
+		return s.refresh()
 	}
 	return lastErr
 }
 
-func syncMemberOnce(dir, name, modelLabel string, minLastReadSeq int64) error {
+// All bridge processes lock the stable directory, not the replaceable JSON inode.
+// Native agy may replace the snapshot without taking our lock, so revalidate the
+// source just before committing, retrying a patch against the newer version.
+func syncMemberOnce(dir, name, cid, modelLabel string, minLastReadSeq int64) error {
+	lock, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
@@ -457,8 +482,13 @@ func syncMemberOnce(dir, name, modelLabel string, minLastReadSeq int64) error {
 		return err
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
 		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("trailing data in members.json")
 	}
 	members, ok := doc["members"].(map[string]any)
 	if !ok {
@@ -469,14 +499,18 @@ func syncMemberOnce(dir, name, modelLabel string, minLastReadSeq int64) error {
 		return nil
 	}
 
+	if cid != "" && rec["conversation_id"] != cid {
+		return errors.New("swarm member changed")
+	}
+	if rec["killed"] == true || rec["desired_state"] == "KILLED" || rec["phase"] == "KILLED" {
+		return nil
+	}
 	changed := false
-	if modelLabel != "" {
-		for _, key := range []string{"model", "desired_model", "applied_model"} {
-			if rec[key] != modelLabel {
-				rec[key] = modelLabel
-				changed = true
-			}
-		}
+	// agy displays model in the roster. desired_model and applied_model
+	// are native routing fields and must keep the real Gemini relay ID.
+	if modelLabel != "" && rec["model"] != modelLabel {
+		rec["model"] = modelLabel
+		changed = true
 	}
 	if minLastReadSeq > 0 {
 		cur, _ := toInt64(rec["last_read_seq"])
@@ -504,6 +538,11 @@ func syncMemberOnce(dir, name, modelLabel string, minLastReadSeq int64) error {
 	if err := errors.Join(werr, cerr); err != nil {
 		_ = root.Remove(tmp)
 		return err
+	}
+	current, err := root.ReadFile("members.json")
+	if err != nil || !bytes.Equal(current, raw) {
+		_ = root.Remove(tmp)
+		return errors.New("concurrent native roster update")
 	}
 	if err := root.Rename(tmp, "members.json"); err != nil {
 		_ = root.Remove(tmp)
