@@ -56,7 +56,7 @@ func parseArgs(args []string) (o options, err error) {
 	fs.StringVar(&o.codex, "codex", "codex", "Codex CLI executable")
 	fs.StringVar(&o.model, "model", "", "front agy model (default: agy selection)")
 	fs.StringVar(&o.codexModel, "codex-model", "", "default Codex model override (default: follow ~/.codex/config.toml or dynamic swarm model)")
-	fs.StringVar(&o.relayModel, "relay-model", "", "optional lightweight agy model for Codex relay turns (e.g. flash_lite)")
+	fs.StringVar(&o.relayModel, "relay-model", "", "optional lightweight agy model for Codex relay turns (e.g. gemini-helium-low, or auto)")
 	fs.StringVar(&o.sandbox, "sandbox", "", "optional Codex sandbox override: read-only, workspace-write, or danger-full-access (default: follow ~/.codex/config.toml)")
 	write := fs.Bool("workspace-write", false, "shorthand for --sandbox=workspace-write")
 	fs.BoolVar(&o.noGemini, "no-gemini", false, "start with Coordinator + Codex only (do not request a default Gemini worker)")
@@ -88,6 +88,20 @@ func parseArgs(args []string) (o options, err error) {
 		}
 		if *p, err = filepath.Abs(*p); err != nil {
 			return o, err
+		}
+	}
+	if o.relayModel != "" {
+		if agyModels, qerr := QueryAgyModels(context.Background(), o.agy); qerr == nil && len(agyModels) > 0 {
+			resolved, _, rerr := resolveRelayModel(o.relayModel, agyModels)
+			if rerr != nil {
+				return o, rerr
+			}
+			o.relayModel = resolved
+		} else if strings.EqualFold(strings.TrimSpace(o.relayModel), "auto") ||
+			strings.EqualFold(strings.TrimSpace(o.relayModel), "inherit") ||
+			strings.EqualFold(strings.TrimSpace(o.relayModel), "none") ||
+			strings.EqualFold(strings.TrimSpace(o.relayModel), "off") {
+			o.relayModel = ""
 		}
 	}
 	o.exe, err = os.Executable()

@@ -61,6 +61,7 @@ type Orchestrator struct {
 
 	mu               sync.Mutex
 	rootCID          string
+	relayModel       string
 	frontCalls       int
 	activities       map[string]string // member name -> working | waiting | stopped | unknown
 	codexSlots       map[string]*codexSlot
@@ -68,6 +69,7 @@ type Orchestrator struct {
 	cachedModels     []CodexModelInfo
 	modelsLoaded     bool
 	injectModelsNext bool
+	injectNoticeNext string
 	lastSteerAt      int64
 	quietSince       time.Time
 	lastReport       MonitorReport
@@ -82,6 +84,7 @@ func NewOrchestrator(ctx context.Context, cancel context.CancelCauseFunc, opts o
 		brainDir:     brainDir,
 		board:        NewBoardStore(),
 		traceFile:    traceFile,
+		relayModel:   opts.relayModel,
 		activities:   map[string]string{},
 		codexSlots:   map[string]*codexSlot{},
 		workerModels: map[string]modelSpec{},
@@ -319,13 +322,22 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 			o.mu.Lock()
 			wantModels := o.injectModelsNext
 			o.injectModelsNext = false
+			notice := o.injectNoticeNext
+			o.injectNoticeNext = ""
 			o.mu.Unlock()
+			var parts []string
+			if notice != "" {
+				parts = append(parts, notice)
+			}
 			if wantModels {
 				if note := formatCodexModelsNote(o.getCodexModels(ctx)); note != "" {
-					return obj{
-						"injectSteps": []obj{{"systemMessage": obj{"systemMessage": note}}},
-					}, true
+					parts = append(parts, note)
 				}
+			}
+			if len(parts) > 0 {
+				return obj{
+					"injectSteps": []obj{{"systemMessage": obj{"systemMessage": strings.Join(parts, "\n\n")}}},
+				}, true
 			}
 		}
 		return nil, false
@@ -386,14 +398,15 @@ func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, b
 		spec := parseModelSpec(rawModel)
 		o.mu.Lock()
 		o.workerModels[name] = spec
+		relay := o.relayModel
 		o.mu.Unlock()
-		o.Note("codex_add_intercept", "worker", name, "model", spec.model, "effort", spec.effort)
+		o.Note("codex_add_intercept", "worker", name, "model", spec.model, "effort", spec.effort, "relay_model", relay)
 
 		// Rewrite agy's model arg so agy never rejects Codex model names (like "gpt-6.3-astra").
-		if o.opts.relayModel != "" || rawModel != "" {
+		if relay != "" || rawModel != "" {
 			return obj{
 				"decision":  "allow",
-				"overwrite": obj{"model": o.opts.relayModel},
+				"overwrite": obj{"model": relay},
 			}, true
 		}
 		return nil, false
@@ -405,6 +418,7 @@ func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, b
 		spec := parseModelSpec(rawModel)
 		o.mu.Lock()
 		o.workerModels[name] = spec
+		relay := o.relayModel
 		var matched []*codexSlot
 		for sName, slot := range o.codexSlots {
 			if sName == name {
@@ -421,10 +435,10 @@ func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, b
 			_ = o.board.SyncMember(slot.name, slot.client.ModelLabel(), 0)
 		}
 		o.Note("codex_model_switch", "worker", name, "model", spec.model, "effort", spec.effort)
-		if o.opts.relayModel != "" || rawModel != "" {
+		if relay != "" || rawModel != "" {
 			return obj{
 				"decision":  "allow",
-				"overwrite": obj{"model": o.opts.relayModel},
+				"overwrite": obj{"model": relay},
 			}, true
 		}
 		return nil, false
@@ -458,6 +472,21 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 			}
 		case "add":
 			if IsCodexMember(name) {
+				// Runtime foolproofing: if a configured relay_model was retired/rejected by agy,
+				// immediately clear it so a retry inherits coordinator's model cleanly.
+				if ev.Error != "" {
+					o.mu.Lock()
+					prev := o.relayModel
+					if prev != "" {
+						o.relayModel = ""
+						o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] Relay model %q was rejected by agy (%s). Automatically fell back to inheriting your current model—please retry swarm(action=\"add\", name=%q).", prev, ev.Error, name)
+					}
+					o.mu.Unlock()
+					if prev != "" {
+						o.Note("relay_model_fallback", "previous", prev, "error", ev.Error)
+					}
+					break
+				}
 				// Handle both single worker ("codex") and sharded copies ("codex-1".."codex-k").
 				for mName, m := range o.board.Members() {
 					if !IsCodexMember(mName) || m.IsKilled() {
@@ -471,6 +500,19 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 			}
 		case "model":
 			if IsCodexMember(name) {
+				if ev.Error != "" {
+					o.mu.Lock()
+					prev := o.relayModel
+					if prev != "" {
+						o.relayModel = ""
+						o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] Relay model %q was rejected by agy (%s). Automatically fell back to inheriting your current model.", prev, ev.Error)
+					}
+					o.mu.Unlock()
+					if prev != "" {
+						o.Note("relay_model_fallback", "previous", prev, "error", ev.Error)
+					}
+					break
+				}
 				o.mu.Lock()
 				slots := make([]*codexSlot, 0, len(o.codexSlots))
 				for sName, slot := range o.codexSlots {

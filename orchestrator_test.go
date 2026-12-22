@@ -51,7 +51,7 @@ func setupOrchestrator(t *testing.T, opts options) (*Orchestrator, string) {
 }
 
 func TestNativePreToolUsePassthroughAndRelayModelOverwrite(t *testing.T) {
-	o, _ := setupOrchestrator(t, options{relayModel: "flash_lite"})
+	o, _ := setupOrchestrator(t, options{relayModel: "gemini-helium-low"})
 
 	// Arbitrary non-swarm tools MUST return empty passthrough (hasBody=false).
 	ev := HookEvent{Event: "PreToolUse", ConversationID: testGemID}
@@ -66,7 +66,7 @@ func TestNativePreToolUsePassthroughAndRelayModelOverwrite(t *testing.T) {
 	addCodex.ToolCall.Name = "swarm"
 	addCodex.ToolCall.Args = obj{"action": "add", "name": "codex", "brief": "work"}
 	resp, has := o.HandleHook(t.Context(), addCodex)
-	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "flash_lite" {
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "gemini-helium-low" {
 		t.Fatalf("expected relay-model overwrite for codex, got %v %v", resp, has)
 	}
 
@@ -325,7 +325,7 @@ func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := runInstall([]string{"--codex", fakeCodex, "--relay-model", "flash_lite"}); err != nil {
+	if err := runInstall([]string{"--agy", "/nonexistent-agy", "--codex", fakeCodex, "--relay-model", "gemini-helium-low"}); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(hooksPath)
@@ -340,7 +340,7 @@ func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
 		t.Fatalf("install lost existing hooks or missing namespace: %v", doc)
 	}
 	cfg := loadInstalledConfig(home)
-	if cfg.CodexBin != fakeCodex || cfg.RelayModel != "flash_lite" || cfg.Sandbox != "" || cfg.CodexModel != "" {
+	if cfg.CodexBin != fakeCodex || cfg.RelayModel != "gemini-helium-low" || cfg.Sandbox != "" || cfg.CodexModel != "" {
 		t.Fatalf("unexpected installed config: %+v", cfg)
 	}
 

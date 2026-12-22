@@ -15,9 +15,11 @@
 
 ```sh
 go build -o bin/agy-codex-swarm .
+# 安装时会自动查询 `agy models` 并选中最便宜的轻量中继模型（例如 gemini-helium-low）
 ./bin/agy-codex-swarm install
-# 可选：为 Codex 的单次原生发帖中继指定最轻量模型（例如 flash_lite）
-# ./bin/agy-codex-swarm install --relay-model flash_lite
+# 如需手动指定或关闭中继模型覆盖：
+# ./bin/agy-codex-swarm install --relay-model gemini-4-hydrogen-low
+# ./bin/agy-codex-swarm install --relay-model inherit
 ```
 
 安装完成后，像平时一样直接启动 `agy`：

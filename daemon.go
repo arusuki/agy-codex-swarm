@@ -25,6 +25,7 @@ const (
 // installedConfig is stored at ~/.gemini/config/agy-codex-swarm.json.
 // Empty fields follow Codex CLI's own ~/.codex/config.toml defaults.
 type installedConfig struct {
+	AgyBin     string `json:"agy_bin,omitempty"`
 	CodexBin   string `json:"codex_bin,omitempty"`
 	CodexModel string `json:"codex_model,omitempty"`
 	RelayModel string `json:"relay_model,omitempty"`
@@ -69,6 +70,15 @@ func loadInstalledConfig(home string) installedConfig {
 	if err == nil {
 		_ = json.Unmarshal(raw, &cfg)
 	}
+	if cfg.AgyBin == "" {
+		if p, err := exec.LookPath("agy"); err == nil {
+			if abs, err := filepath.Abs(p); err == nil {
+				cfg.AgyBin = abs
+			}
+		} else {
+			cfg.AgyBin = "agy"
+		}
+	}
 	if cfg.CodexBin == "" {
 		if p, err := exec.LookPath("codex"); err == nil {
 			if abs, err := filepath.Abs(p); err == nil {
@@ -99,10 +109,11 @@ func buildGlobalHookSpec(exe string) obj {
 // so normal `agy` + `/swarm ...` works automatically without a wrapper launcher.
 func runInstall(args []string) error {
 	fs := flag.NewFlagSet("agy-codex-swarm install", flag.ContinueOnError)
-	var codexBin, codexModel, relayModel, sandbox string
+	var agyBin, codexBin, codexModel, relayModel, sandbox string
+	fs.StringVar(&agyBin, "agy", "agy", "agy CLI executable path (used to auto-detect cheapest relay model)")
 	fs.StringVar(&codexBin, "codex", "codex", "Codex CLI executable path")
 	fs.StringVar(&codexModel, "codex-model", "", "default Codex model override (empty = follow ~/.codex/config.toml)")
-	fs.StringVar(&relayModel, "relay-model", "", "optional lightweight agy model for Codex relay step (e.g. flash_lite)")
+	fs.StringVar(&relayModel, "relay-model", "auto", "agy model for Codex single-step relay: auto (cheapest from `agy models`), inherit, or an explicit `agy models` ID")
 	fs.StringVar(&sandbox, "sandbox", "", "optional Codex sandbox override (empty = follow ~/.codex/config.toml)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -115,6 +126,26 @@ func runInstall(args []string) error {
 	if resolvedCodex, err = filepath.Abs(resolvedCodex); err != nil {
 		return err
 	}
+	resolvedAgy := ""
+	if p, err := exec.LookPath(agyBin); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			resolvedAgy = abs
+		}
+	}
+
+	// Auto-select cheapest agy model or validate user-specified --relay-model against live `agy models`.
+	var agyModels []AgyModelInfo
+	var agyQueryErr error
+	if resolvedAgy != "" && !strings.EqualFold(strings.TrimSpace(relayModel), "inherit") &&
+		!strings.EqualFold(strings.TrimSpace(relayModel), "none") &&
+		!strings.EqualFold(strings.TrimSpace(relayModel), "off") {
+		agyModels, agyQueryErr = QueryAgyModels(context.Background(), resolvedAgy)
+	}
+	chosenRelay, autoPicked, err := resolveRelayModel(relayModel, agyModels)
+	if err != nil {
+		return err
+	}
+
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -162,9 +193,10 @@ func runInstall(args []string) error {
 
 	// Write config file.
 	cfg := installedConfig{
+		AgyBin:     resolvedAgy,
 		CodexBin:   resolvedCodex,
 		CodexModel: codexModel,
-		RelayModel: relayModel,
+		RelayModel: chosenRelay,
 		Sandbox:    sandbox,
 	}
 	encodedCfg, err := json.MarshalIndent(cfg, "", "  ")
@@ -177,10 +209,20 @@ func runInstall(args []string) error {
 	}
 
 	fmt.Printf("Installed agy-codex-swarm for normal `agy`:\n")
-	fmt.Printf("  Hooks:  %s (namespace %q)\n", hooksPath, hookNamespace)
-	fmt.Printf("  Skill:  %s\n", filepath.Join(skillTargetDir, "SKILL.md"))
-	fmt.Printf("  Config: %s\n", cfgPath)
-	fmt.Printf("  Codex:  %s (sandbox/model follow ~/.codex/config.toml unless overridden)\n", resolvedCodex)
+	fmt.Printf("  Hooks:       %s (namespace %q)\n", hooksPath, hookNamespace)
+	fmt.Printf("  Skill:       %s\n", filepath.Join(skillTargetDir, "SKILL.md"))
+	fmt.Printf("  Config:      %s\n", cfgPath)
+	fmt.Printf("  Codex:       %s (sandbox/model follow ~/.codex/config.toml unless overridden)\n", resolvedCodex)
+	switch {
+	case chosenRelay != "" && autoPicked:
+		fmt.Printf("  Relay model: %s (auto-selected cheapest from `agy models`)\n", chosenRelay)
+	case chosenRelay != "":
+		fmt.Printf("  Relay model: %s (verified against `agy models`)\n", chosenRelay)
+	case agyQueryErr != nil:
+		fmt.Printf("  Relay model: inherit (could not query `agy models`: %v)\n", agyQueryErr)
+	default:
+		fmt.Printf("  Relay model: inherit\n")
+	}
 	fmt.Printf("\nNow just run `agy` in any project and use `/swarm ...` with workers named `codex` or `codex-*`.\n")
 	return nil
 }
@@ -248,7 +290,19 @@ func runStatus() error {
 		fmt.Printf("Sandbox:        (follow ~/.codex/config.toml)\n")
 	}
 	if cfg.RelayModel != "" {
-		fmt.Printf("Relay model:    %s\n", cfg.RelayModel)
+		relayStatus := cfg.RelayModel
+		if agyModels, err := QueryAgyModels(context.Background(), cfg.AgyBin); err == nil && len(agyModels) > 0 {
+			if _, _, verr := resolveRelayModel(cfg.RelayModel, agyModels); verr != nil {
+				relayStatus += " (WARNING: no longer listed in `agy models`, run `agy-codex-swarm install` to refresh)"
+			} else if best, ok := pickCheapestRelayModel(agyModels); ok && best.ID == cfg.RelayModel {
+				relayStatus += " (verified cheapest)"
+			} else {
+				relayStatus += " (verified)"
+			}
+		}
+		fmt.Printf("Relay model:    %s\n", relayStatus)
+	} else {
+		fmt.Printf("Relay model:    (inherit coordinator model; run `agy-codex-swarm install` to auto-select cheapest)\n")
 	}
 
 	if models, err := QueryCodexModels(context.Background(), cfg.CodexBin); err == nil && len(models) > 0 {
