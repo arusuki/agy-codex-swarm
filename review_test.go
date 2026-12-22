@@ -263,3 +263,28 @@ func TestSteerAfterUnreadGap(t *testing.T) {
 		t.Fatal("failed to deduplicate after the gap was read")
 	}
 }
+
+func TestSwitchTargetsExplicitMemberOnly(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{})
+	one := o.getOrCreateCodexSlot("codex")
+	other := o.getOrCreateCodexSlot("codex-1")
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	ev.ToolCall.Name = "swarm"
+	ev.ToolCall.ID = "switch-one"
+	ev.ToolCall.Args = obj{"action": "model", "name": "codex", "model": "model-new:low"}
+	o.HandleHook(t.Context(), ev)
+	ev.Event = "PostToolUse"
+	o.HandleHook(t.Context(), ev)
+	if one.client.ModelLabel() != "model-new (low)" || other.client.ModelLabel() != "gpt-5.4" {
+		t.Fatal("model switch crossed worker boundary")
+	}
+	ev.Event = "PreToolUse"
+	ev.ToolCall.ID = "workers"
+	ev.ToolCall.Args = obj{"action": "add", "name": "codex-team", "n": 2, "model": "model-pair:high"}
+	o.HandleHook(t.Context(), ev)
+	ev.Event = "PostToolUse"
+	o.HandleHook(t.Context(), ev)
+	if o.getOrCreateCodexSlot("codex-team-1").client.ModelLabel() != "model-pair (high)" {
+		t.Fatal("copy group lost requested model")
+	}
+}

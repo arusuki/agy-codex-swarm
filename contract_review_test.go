@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,44 @@ func TestReviewModelCatalogTab(t *testing.T) {
 	rows := parseAgyModelsOutput("gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n")
 	if id, _, err := resolveRelayModel("auto", rows); err != nil || id != "gemini-4-hydrogen-low" {
 		t.Fatalf("id=%q rows=%v err=%v", id, rows, err)
+	}
+}
+
+func TestReviewDuplicateNameNotRelayFailure(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{relayModel: "gemini-4-hydrogen-low"})
+	o.queryAgyModelsFn = func(context.Context, string) ([]AgyModelInfo, error) {
+		return []AgyModelInfo{{ID: "gemini-4-hydrogen-low"}}, nil
+	}
+	ev := HookEvent{Event: "PostToolUse", ConversationID: testCoordID, Error: "the swarm already has a member named \"codex\""}
+	ev.ToolCall.Name = "swarm"
+	ev.ToolCall.Args = obj{"action": "add", "name": "codex", "model": "gemini-4-hydrogen-low"}
+	post := ev
+	ev.Event = "PreToolUse"
+	ev.Error = ""
+	o.HandleHook(t.Context(), ev)
+	o.HandleHook(t.Context(), post)
+	ev.ToolCall.Args = obj{"action": "add", "name": "codex-b", "brief": "work"}
+	resp, _ := o.HandleHook(t.Context(), ev)
+	if resp["decision"] == "deny" {
+		t.Error(resp)
+	}
+}
+
+func TestReviewRejectedSwitch(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{})
+	c := o.getOrCreateCodexSlot("codex").client
+	before := c.ModelLabel()
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	ev.ToolCall.Name = "swarm"
+	ev.ToolCall.ID = "switch"
+	ev.ToolCall.Args = obj{"action": "model", "name": "codex", "model": "gpt-6.2-sol:low"}
+	o.HandleHook(t.Context(), ev)
+	ev.Event = "PostToolUse"
+	ev.Error = "worker \"codex\" is mid-turn; switch its model once status shows it waiting"
+	ev.ToolCall.Args["model"] = ""
+	o.HandleHook(t.Context(), ev)
+	if after := c.ModelLabel(); after != before {
+		t.Errorf("switch rejected; client changed %q -> %q", before, after)
 	}
 }
 

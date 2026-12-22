@@ -24,6 +24,13 @@ const (
 	phaseParking
 )
 
+type modelRequest struct {
+	group               bool
+	name, action, relay string
+	spec                modelSpec
+	ready               chan struct{}
+}
+
 type codexSlot struct {
 	postID            string
 	postPending       bool
@@ -102,9 +109,12 @@ type Orchestrator struct {
 	relayBlocked     bool
 	relayBlockReason string
 	queryAgyModelsFn func(context.Context, string) ([]AgyModelInfo, error)
+	modelWaitTimeout time.Duration
 	frontCalls       int
 	activities       map[string]string // member name -> working | waiting | stopped | unknown
 	codexSlots       map[string]*codexSlot
+	requests         map[string]*modelRequest
+	groupModels      map[string]modelSpec
 	workerModels     map[string]modelSpec // per-worker dynamically chosen Codex model/effort
 	cachedModels     []CodexModelInfo
 	modelsLoaded     bool
@@ -131,6 +141,8 @@ func NewOrchestrator(ctx context.Context, cancel context.CancelCauseFunc, opts o
 		activities:       map[string]string{},
 		codexSlots:       map[string]*codexSlot{},
 		workerModels:     map[string]modelSpec{},
+		groupModels:      map[string]modelSpec{},
+		requests:         map[string]*modelRequest{},
 	}
 }
 
@@ -267,17 +279,31 @@ func (o *Orchestrator) identifyMember(ev HookEvent) (role string, known bool) {
 	return "", false
 }
 
+func (r *modelRequest) targets(worker string) bool {
+	if r.name == worker {
+		return true
+	}
+	prefix, copy := copyGroupPrefix(worker)
+	return r.group && copy && prefix == r.name
+}
+
 func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if s, ok := o.codexSlots[name]; ok {
 		return s
 	}
-	spec := o.workerModels[name]
-	// Also inherit copy-group model spec if coordinator passed `n` or `tasks` under base name (e.g., "codex" -> "codex-1").
-	if spec.model == "" && spec.effort == "" {
-		if prefix, ok := copyGroupPrefix(name); ok {
-			spec = o.workerModels[prefix]
+	spec, ok := o.workerModels[name]
+	if !ok {
+		if prefix, copy := copyGroupPrefix(name); copy {
+			spec = o.groupModels[prefix]
+		}
+	}
+	// SessionStart may precede the coordinator's PostToolUse for an add.
+	for _, r := range o.requests {
+		if r.action == "add" && r.targets(name) {
+			spec = r.spec
+			break
 		}
 	}
 	client := newCodexClient(o.ctx, name, spec, o.opts, o.board, o.Note, func(member, state string) {
@@ -402,6 +428,17 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 		if IsCodexMember(role) {
 			return o.handleCodexPostInvocation(role)
 		}
+		// Tool receipts precede PostInvocation. Discard an orphaned
+		// request so a cancelled/denied call cannot poison later switches.
+		o.mu.Lock()
+		for key, r := range o.requests {
+			if strings.HasPrefix(key, ev.ConversationID+"/") {
+				delete(o.requests, key)
+				close(r.ready)
+				o.Note("swarm_receipt_missing", "action", r.action, "worker", r.name)
+			}
+		}
+		o.mu.Unlock()
 		return nil, false
 
 	case "Stop":
@@ -462,77 +499,110 @@ func (o *Orchestrator) handleNativePreToolUse(role string, ev HookEvent) (obj, b
 	name, _ := ev.ToolCall.Args["name"].(string)
 	rawModel, _ := ev.ToolCall.Args["model"].(string)
 
-	switch action {
-	case "add":
-		if !IsCodexMember(name) {
-			return nil, false
-		}
-		spec := parseModelSpec(rawModel)
-		o.mu.Lock()
-		if o.relayBlocked {
-			reason := o.relayBlockReason
-			o.mu.Unlock()
-			return obj{
-				"decision": "deny",
-				"reason":   reason,
-			}, true
-		}
-		o.workerModels[name] = spec
-		relay := o.relayModel
-		o.mu.Unlock()
-		o.Note("codex_add_intercept", "worker", name, "model", spec.model, "effort", spec.effort, "relay_model", relay)
-
-		// Rewrite agy's model arg so agy never rejects Codex model names (like "gpt-6.3-astra").
-		if relay != "" || rawModel != "" {
-			return obj{
-				"decision":  "allow",
-				"overwrite": obj{"model": relay},
-			}, true
-		}
-		return nil, false
-
-	case "model":
-		if !IsCodexMember(name) {
-			return nil, false
-		}
-		spec := parseModelSpec(rawModel)
-		o.mu.Lock()
-		if o.relayBlocked {
-			reason := o.relayBlockReason
-			o.mu.Unlock()
-			return obj{
-				"decision": "deny",
-				"reason":   reason,
-			}, true
-		}
-		o.workerModels[name] = spec
-		relay := o.relayModel
-		var matched []*codexSlot
-		for sName, slot := range o.codexSlots {
-			if sName == name {
-				matched = append(matched, slot)
-			} else if pfx, ok := copyGroupPrefix(sName); ok && pfx == name {
-				o.workerModels[sName] = spec
-				matched = append(matched, slot)
-			}
-		}
-		o.mu.Unlock()
-
-		for _, slot := range matched {
-			slot.client.SetModel(spec)
-			_ = o.board.SyncMember(slot.name, slot.client.ModelLabel(), 0)
-		}
-		o.Note("codex_model_switch", "worker", name, "model", spec.model, "effort", spec.effort)
-		if relay != "" || rawModel != "" {
-			return obj{
-				"decision":  "allow",
-				"overwrite": obj{"model": relay},
-			}, true
-		}
+	if !requestsCodex(ev) {
 		return nil, false
 	}
+	spec := parseModelSpec(rawModel)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.relayBlocked {
+		return obj{"decision": "deny", "reason": o.relayBlockReason}, true
+	}
+	if action == "model" && spec.model == "" {
+		return obj{"decision": "deny", "reason": "Specify a Codex model."}, true
+	}
+	key := requestKey(ev)
+	n, _ := toInt64(ev.ToolCall.Args["n"])
+	tasks, _ := ev.ToolCall.Args["tasks"].([]any)
+	_, group := o.groupModels[name]
+	_, individual := o.board.Member(name)
+	// The suffix alone is ambiguous. A separately added codex-1 must not
+	// change model when the coordinator switches the individual codex.
+	request := &modelRequest{name: name, action: action, spec: spec, relay: o.relayModel, ready: make(chan struct{})}
+	request.group = action == "add" && (n > 1 || len(tasks) > 0) || action == "model" && group && !individual
+	for id, r := range o.requests {
+		if id != key && (r.targets(name) || request.targets(r.name)) {
+			return obj{"decision": "deny", "reason": "A model or add request for this worker is still pending."}, true
+		}
+	}
+	if _, ok := o.requests[key]; !ok {
+		o.requests[key] = request
+	}
+	o.Note("codex_"+action+"_intercept", "worker", name, "model", spec.model, "effort", spec.effort, "relay_model", o.relayModel)
+	return obj{"decision": "allow", "overwrite": obj{"model": o.relayModel}}, true
+}
 
-	return nil, false
+func requestKey(ev HookEvent) string {
+	return ev.ConversationID + "/" + ev.ToolCall.ID + "/" + fmt.Sprint(ev.ToolCall.Args["action"]) + "/" + fmt.Sprint(ev.ToolCall.Args["name"])
+}
+
+// Model changes are committed only on the matching native tool receipt.
+// A worker can wake from the switch before that receipt reaches the daemon.
+func (o *Orchestrator) finishModelRequest(ev HookEvent) {
+	key := requestKey(ev)
+	o.mu.Lock()
+	r := o.requests[key]
+	if r == nil {
+		o.mu.Unlock()
+		return
+	}
+	delete(o.requests, key)
+	var changed []*codexSlot
+	if ev.Error == "" {
+		if r.group {
+			o.groupModels[r.name] = r.spec
+		} else {
+			o.workerModels[r.name] = r.spec
+		}
+		if r.action == "model" {
+			for name, slot := range o.codexSlots {
+				if r.targets(name) {
+					o.workerModels[name] = r.spec
+					slot.client.SetModel(r.spec)
+					changed = append(changed, slot)
+				}
+			}
+		}
+	}
+	close(r.ready)
+	o.mu.Unlock()
+	if ev.Error != "" {
+		o.handleRelayModelError(r, ev.Error)
+		return
+	}
+	for _, slot := range changed {
+		slot.client.syncRoster(slot.client.ModelLabel(), 0)
+		o.Note("codex_model_switch", "worker", slot.name, "model", r.spec.model, "effort", r.spec.effort)
+	}
+}
+
+func (o *Orchestrator) awaitModelRequest(ctx context.Context, role string) bool {
+	o.mu.Lock()
+	var wait <-chan struct{}
+	for _, r := range o.requests {
+		if r.targets(role) {
+			wait = r.ready
+			break
+		}
+	}
+	timeout := o.modelWaitTimeout
+	o.mu.Unlock()
+	if wait == nil {
+		return true
+	}
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-wait:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, bool) {
@@ -550,7 +620,7 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 				go func() { _ = o.getCodexModels(o.ctx) }()
 			}
 		case "kill":
-			if IsCodexMember(name) {
+			if ev.Error == "" && IsCodexMember(name) {
 				o.mu.Lock()
 				slot := o.codexSlots[name]
 				o.mu.Unlock()
@@ -558,41 +628,8 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 					slot.client.Stop("removed by swarm kill")
 				}
 			}
-		case "add":
-			if IsCodexMember(name) {
-				if ev.Error != "" {
-					o.handleRelayModelError(action, name, ev.Error)
-					break
-				}
-				// Handle both single worker ("codex") and sharded copies ("codex-1".."codex-k").
-				for mName, m := range o.board.Members() {
-					if !IsCodexMember(mName) || m.IsKilled() {
-						continue
-					}
-					if mName == name || strings.HasPrefix(mName, name+"-") {
-						slot := o.getOrCreateCodexSlot(mName)
-						_ = o.board.SyncMember(mName, slot.client.ModelLabel(), 0)
-					}
-				}
-			}
-		case "model":
-			if IsCodexMember(name) {
-				if ev.Error != "" {
-					o.handleRelayModelError(action, name, ev.Error)
-					break
-				}
-				o.mu.Lock()
-				slots := make([]*codexSlot, 0, len(o.codexSlots))
-				for sName, slot := range o.codexSlots {
-					if sName == name || strings.HasPrefix(sName, name+"-") {
-						slots = append(slots, slot)
-					}
-				}
-				o.mu.Unlock()
-				for _, slot := range slots {
-					_ = o.board.SyncMember(slot.name, slot.client.ModelLabel(), 0)
-				}
-			}
+		case "add", "model":
+			o.finishModelRequest(ev)
 		}
 
 	case "post_message":
@@ -606,10 +643,15 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 // primary model. It first tries to pick the next cheapest lightweight model
 // from live `agy models`; if none exists, it blocks further Codex spawns and
 // instructs the coordinator to inform the user explicitly.
-func (o *Orchestrator) handleRelayModelError(action, name, errMsg string) {
+func (o *Orchestrator) handleRelayModelError(req *modelRequest, errMsg string) {
+	action, name, prev := req.action, req.name, req.relay
+	msg := strings.ToLower(errMsg)
+	if prev == "" || !strings.Contains(msg, strings.ToLower(prev)) ||
+		!(strings.Contains(msg, "unknown model") || strings.Contains(msg, "unsupported model") || strings.Contains(msg, "model not found") || strings.Contains(msg, "model unavailable")) {
+		return
+	}
 	o.mu.Lock()
-	prev := o.relayModel
-	if prev == "" {
+	if prev != o.relayModel || o.failedRelays[strings.ToLower(prev)] {
 		o.mu.Unlock()
 		return
 	}
@@ -677,6 +719,28 @@ func (o *Orchestrator) steerActiveCodexWorkers() {
 }
 
 func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string) (obj, bool) {
+	if !o.awaitModelRequest(ctx, role) {
+		slot := o.getOrCreateCodexSlot(role)
+		slot.mu.Lock()
+		if len(slot.outbox) > 0 {
+			slot.undelivered = true
+		}
+		if ctx.Err() != nil {
+			// Hook caller disconnected/cancelled; never strand phaseParking into
+			// the next turn or clobber a newly started working turn.
+			if slot.phase != phaseWorking {
+				slot.phase = phaseIdle
+				slot.parkRetries = 0
+				slot.parkTextOnly = false
+				slot.resetInvFlagsLocked()
+			}
+			slot.mu.Unlock()
+			return nil, false
+		}
+		slot.enterParkingLocked()
+		slot.mu.Unlock()
+		return parkPromptResponse("Waiting for native swarm tool confirmation."), true
+	}
 	slot := o.getOrCreateCodexSlot(role)
 	slot.mu.Lock()
 	phase := slot.phase

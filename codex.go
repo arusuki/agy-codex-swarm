@@ -344,12 +344,15 @@ type codexClient struct {
 	stopped        bool
 	stopReason     string
 	threadID       string
+	lastCompleted  string
 	turnID         string
 	turns          int
 	toolCalls      int
 	totalTokens    int64
 	cursor         int64
 	readSeqs       map[int64]bool
+	switchPending  bool
+	interrupting   bool
 	steeredSeq     int64
 	steeredPending int
 	outbox         []string
@@ -420,6 +423,9 @@ func (c *codexClient) setActivity(state string) {
 // (applied on thread/start if not yet started, or on the very next turn/start on the same thread).
 func (c *codexClient) SetModel(spec modelSpec) {
 	c.mu.Lock()
+	if c.waitResume != nil && (spec.model != c.model || spec.effort != c.effort) {
+		c.switchPending = true
+	}
 	if spec.model != "" {
 		c.model = spec.model
 	}
@@ -439,6 +445,9 @@ func (c *codexClient) ModelLabel() string {
 	}
 	if c.effort != "" {
 		base = base + " (" + c.effort + ")"
+	}
+	if c.switchPending {
+		base = "[pending] " + base
 	}
 	stopped := c.stopped
 	c.mu.Unlock()
@@ -730,15 +739,18 @@ func (c *codexClient) handleNotification(method string, p obj) {
 		status, _ := turn["status"].(string)
 		c.mu.Lock()
 		match := p["threadId"] == c.threadID && (c.turnID == "" || tid == c.turnID)
+		intendedInterrupt := c.interrupting && status == "interrupted"
 		if match {
+			c.lastCompleted = tid
 			c.turnID = ""
+			c.interrupting = false
 		}
 		c.mu.Unlock()
 		if !match {
 			return
 		}
 		c.note("codex_turn_completed", "turn", tid, "status", status)
-		if status == "completed" {
+		if status == "completed" || intendedInterrupt {
 			c.setActivity("idle")
 			c.signalPause(turnPause{kind: pauseTurnDone})
 		} else {
@@ -1000,6 +1012,7 @@ drained:
 	c.mu.Lock()
 	c.summaries = nil
 	resumeCh := c.waitResume
+	switchWait := c.switchPending && resumeCh != nil
 	c.waitResume = nil
 	curCursor := c.cursor
 	turns := c.turns
@@ -1008,6 +1021,15 @@ drained:
 	turnEffort := c.effort
 	c.mu.Unlock()
 
+	if switchWait {
+		// A dynamic tool reply resumes the OLD turn with its original model.
+		// Interrupt it, wait for completion and start on the same thread.
+		if err := c.interruptWait(ctx); err != nil {
+			c.Stop("Codex model switch could not interrupt the previous turn")
+			return nil, c.Cursor(), "Model switch interrupted", fmt.Sprintf("@coordinator [codex:%s] model switch failed while waiting.", c.name)
+		}
+		resumeCh = nil
+	}
 	if resumeCh != nil {
 		c.setActivity("working")
 		c.note("codex_resume_wait", "head", startHead)
@@ -1052,7 +1074,10 @@ drained:
 		}
 		c.mu.Lock()
 		c.turns++
-		c.turnID = turnID
+		if c.lastCompleted != turnID {
+			c.turnID = turnID
+		}
+		c.switchPending = false
 		c.mu.Unlock()
 		c.note("codex_turn_start", "turn", turnID, "count", turns+1, "model", turnModel, "effort", turnEffort)
 	}
@@ -1140,6 +1165,30 @@ func (c *codexClient) Steer(seq int64, fromAgent, text string) bool {
 	c.mu.Unlock()
 	c.note("codex_steered", "seq", seq, "from", fromAgent)
 	return true
+}
+
+func (c *codexClient) interruptWait(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	c.mu.Lock()
+	tid, turnID := c.threadID, c.turnID
+	c.interrupting = true
+	c.mu.Unlock()
+	if _, err := c.rpc(ctx, "turn/interrupt", obj{"threadId": tid, "turnId": turnID}); err != nil {
+		return err
+	}
+	select {
+	case ev := <-c.pauseCh:
+		if ev.kind != pauseTurnDone {
+			return errors.New("unexpected interrupt result")
+		}
+		c.cancelAllInFlight()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return c.closedError("interrupt")
+	}
 }
 
 func (c *codexClient) interruptActiveTurn() {

@@ -308,9 +308,9 @@ func TestParseModelSpecAndResolvedDefault(t *testing.T) {
 	if got := c.ModelLabel(); got != "gpt-default-from-config" {
 		t.Fatalf("expected resolved default model label, got %q", got)
 	}
-	// Mid-session dynamic model switch updates label immediately.
+	// An outstanding wait still belongs to the old turn until interrupted.
 	c.SetModel(parseModelSpec("gpt-6.3-astra:high"))
-	if got := c.ModelLabel(); got != "gpt-6.3-astra (high)" {
+	if got := c.ModelLabel(); got != "[pending] gpt-6.3-astra (high)" {
 		t.Fatalf("expected switched model label, got %q", got)
 	}
 }

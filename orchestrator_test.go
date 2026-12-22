@@ -284,6 +284,7 @@ func TestDynamicPerWorkerModelAndMidSessionSwitch(t *testing.T) {
 	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "" {
 		t.Fatalf("expected cleared agy model overwrite, got %v %v", resp, has)
 	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCoordID, ToolCall: addEv.ToolCall})
 	slot := o.getOrCreateCodexSlot("codex")
 	if got := slot.client.ModelLabel(); got != "gpt-6.3-astra (high)" {
 		t.Fatalf("worker model = %q, want %q", got, "gpt-6.3-astra (high)")
@@ -297,6 +298,10 @@ func TestDynamicPerWorkerModelAndMidSessionSwitch(t *testing.T) {
 	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["model"] != "" {
 		t.Fatalf("expected model switch overwrite, got %v %v", resp, has)
 	}
+	if got := slot.client.ModelLabel(); got != "gpt-6.3-astra (high)" {
+		t.Fatal("unconfirmed switch applied")
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCoordID, ToolCall: swEv.ToolCall})
 	if got := slot.client.ModelLabel(); got != "gpt-6.2-sol (low)" {
 		t.Fatalf("switched model = %q, want %q", got, "gpt-6.2-sol (low)")
 	}
@@ -601,6 +606,120 @@ func TestCodexParkTextOnlyDisobeyAndWaitErrorFallbacks(t *testing.T) {
 	if slot.phase != phaseIdle {
 		slot.mu.Unlock()
 		t.Fatalf("expected phaseIdle after OK recovery, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+}
+
+func TestCodexAllParkingEntryPointsAndStopReset(t *testing.T) {
+	o, _ := setupOrchestrator(t, options{})
+	slot := o.getOrCreateCodexSlot("codex")
+
+	// 1. ConsumeSteeredWake enters phaseParking, allows swarm_wait with coveredSeq, then returns to phaseIdle.
+	seedPost(t, o.board, "gemini", "@codex steered msg")
+	slot.client.mu.Lock()
+	slot.client.markReadLocked(1)
+	slot.client.markReadLocked(2)
+	slot.client.steeredSeq = 2
+	slot.client.steeredPending = 1
+	slot.client.mu.Unlock()
+
+	resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "Already handled mid-turn via steer.") || !strings.Contains(jsonString(resp), "swarm_wait") {
+		t.Fatalf("expected steer park prompt, got %v %v", resp, has)
+	}
+	waitEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	waitEv.ToolCall.ID = "steer-wait"
+	waitEv.ToolCall.Name = "swarm_wait"
+	resp, has = o.HandleHook(t.Context(), waitEv)
+	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["since"] != int64(2) {
+		t.Fatalf("expected swarm_wait allow with since=2 after steer, got %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv.ToolCall})
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected passthrough after steer swarm_wait, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("expected phaseIdle after steer park, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+
+	// 2a. awaitModelRequest timeout (live caller, ctx.Err() == nil) enters phaseParking while preserving outbox as undelivered.
+	o.modelWaitTimeout = 20 * time.Millisecond
+	o.mu.Lock()
+	req := &modelRequest{name: "codex", action: "model", ready: make(chan struct{})}
+	o.requests["pending-req"] = req
+	o.mu.Unlock()
+	slot.mu.Lock()
+	slot.outbox = []string{"@gemini unsent"}
+	slot.phase = phaseRelaying
+	slot.mu.Unlock()
+
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "Waiting for native swarm tool confirmation.") {
+		t.Fatalf("expected awaitModelRequest timeout park prompt, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseParking || !slot.undelivered || len(slot.outbox) != 1 {
+		slot.mu.Unlock()
+		t.Fatalf("awaitModelRequest timeout must enter phaseParking and keep undelivered outbox: phase=%v undelivered=%v outbox=%v", slot.phase, slot.undelivered, slot.outbox)
+	}
+	slot.mu.Unlock()
+	if resp, has := o.HandleHook(t.Context(), waitEv); !has || resp["decision"] != "allow" {
+		t.Fatalf("expected swarm_wait allow after awaitModelRequest timeout, got %v %v", resp, has)
+	}
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv.ToolCall})
+
+	// 2b. awaitModelRequest ctx cancel (hook disconnected) must NOT strand phaseParking while still preserving undelivered outbox.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	resp, has = o.HandleHook(canceledCtx, HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if has || resp != nil {
+		t.Fatalf("canceled awaitModelRequest should return empty passthrough, got %v %v", resp, has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle || !slot.undelivered || len(slot.outbox) != 1 {
+		slot.mu.Unlock()
+		t.Fatalf("canceled awaitModelRequest must stay phaseIdle with undelivered outbox: phase=%v undelivered=%v outbox=%v", slot.phase, slot.undelivered, slot.outbox)
+	}
+	slot.mu.Unlock()
+
+	// Clear pending model request and verify next wake retries the preserved undelivered post, then parks cleanly!
+	o.mu.Lock()
+	delete(o.requests, "pending-req")
+	close(req.ready)
+	o.mu.Unlock()
+
+	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_RELAY") {
+		t.Fatalf("expected relay retry for preserved undelivered post, got %v %v", resp, has)
+	}
+	postEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
+	postEv.ToolCall.ID = "retry-post"
+	postEv.ToolCall.Name = "post_message"
+	resp, has = o.HandleHook(t.Context(), postEv)
+	if !has || resp["overwrite"].(obj)["text"] != "@gemini unsent" {
+		t.Fatalf("expected unsent post verbatim overwrite, got %v %v", resp, has)
+	}
+	seedPost(t, o.board, "codex", "@gemini unsent")
+	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: postEv.ToolCall})
+	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
+		t.Fatalf("expected passthrough into park after undelivered retry, got %v %v", resp, has)
+	}
+
+	// 3. Unexpected Stop while in phaseParking resets phaseIdle so the next wake is never stranded.
+	slot.mu.Lock()
+	if slot.phase != phaseParking {
+		slot.mu.Unlock()
+		t.Fatalf("expected phaseParking before Stop, got %v", slot.phase)
+	}
+	slot.mu.Unlock()
+	o.HandleHook(t.Context(), HookEvent{Event: "Stop", ConversationID: testCodexID, TerminationReason: "USER_CANCELED"})
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("Stop must reset phaseParking to phaseIdle, got %v", slot.phase)
 	}
 	slot.mu.Unlock()
 }

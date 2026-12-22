@@ -96,6 +96,15 @@ func (hs *hookServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+func requestsCodex(ev HookEvent) bool {
+	if ev.Event != "PreToolUse" || ev.ToolCall.Name != "swarm" {
+		return false
+	}
+	name, _ := ev.ToolCall.Args["name"].(string)
+	action, _ := ev.ToolCall.Args["action"].(string)
+	return IsCodexMember(name) && (action == "add" || action == "model")
+}
+
 func postHookToSocket(socket, keyFile string, ev HookEvent, rawIn []byte, out io.Writer) error {
 	keyBytes, err := os.ReadFile(keyFile)
 	if err != nil {
