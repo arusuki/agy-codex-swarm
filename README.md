@@ -2,12 +2,9 @@
 
 在**正常的原生 `agy /swarm`** 中无缝加入 Codex CLI 成员——**直接开 `agy`，敲 `/swarm xxx` 就行**。
 
-- **零启动器依赖**：执行一次 `agy-codex-swarm install` 后，平时直接运行正常 `agy`，在任意项目、任意对话里输入 `/swarm ...` 即可添加 `codex` 或 `codex-*` 成员；非 swarm 对话零侵入，退出 `agy` 时后台按需守护进程自动清理。
-- **100% 原生 Roster 与双向唤醒**：`codex` / `codex-*` 在 `Alt+S` 中实时显示原生 `● working` ↔ `○ waiting`、真实 Codex 模型名、计入顶部 `M waiting`、支持按 `Enter` 查看轨迹，支持原生 `@mention` 双向唤醒与执行中 `turn/steer` 实时插话。
-- **动态 Codex 模型选择 & 无多余限制**：
-  - 所有沙箱权限、默认模型、reasoning effort 默认直接沿用你的 `~/.codex/config.toml`；
-  - 没有任何人为的 `max-turns`、`max-tools`、`max-front`、`timeout` 硬上限；
-  - 支持 `swarm(action="models")` 实时发现本机 Codex 模型、支持同一局里给不同 `codex-*` 成员动态指定不同模型与推理强度（如 `gpt-6.3-astra:high`），并支持原生 `swarm(action="model")` 中途热切换（保留 Codex 线程上下文）。
+- **原生会话**。安装一次后直接启动 agy。首次调用相关 swarm 工具时按需启动守护进程，父 agy 退出后自动清理。
+- **成员协作**。用 Alt+S 查看原生 Roster 和模型标签，按 Enter 打开成员轨迹。支持点名唤醒和执行中的 `turn/steer`。
+- **模型选择**。`swarm(action="models")` 在本局首次请求时查询 Codex 模型。添加成员时可指定模型和推理强度，例如 `gpt-6.3-astra:high`。切换已经停在 `swarm_wait` 的成员时，桥接层中断旧回合，在原线程上使用新模型续接。
 
 ## 快速开始（推荐：正常 `agy` 直接用 `/swarm`）
 
@@ -15,34 +12,43 @@
 
 ```sh
 go build -o bin/agy-codex-swarm .
-# 安装时会自动查询 `agy models` 并选中最便宜的轻量中继模型（例如 gemini-helium-low）
+# 安装时查询 `agy models`，按内置优先级选择轻量中继模型（例如 gemini-helium-low）
 ./bin/agy-codex-swarm install
-# 如需手动指定或关闭中继模型覆盖：
+# 如需手动指定或明确继承协调者模型
 # ./bin/agy-codex-swarm install --relay-model gemini-4-hydrogen-low
 # ./bin/agy-codex-swarm install --relay-model inherit
 ```
 
-安装完成后，像平时一样直接启动 `agy`：
+安装完成后，像平时一样直接启动 `agy`。
 
 ```sh
 agy
 ```
 
-在对话里直接用原生 `/swarm` 即可，例如：
+可以在对话里试用下面的指令。
 - `/swarm 让 codex 和 gemini 一起评审这个项目的架构`
 - `/swarm 让 codex-arch 用 gpt-6.3-astra:high 做设计，codex-test 用 gpt-6.2-sol 写测试`
 - 中途想换模型或移除成员，直接让 Coordinator 用原生 `swarm(action="model", name="codex", model="...")` 或 `swarm(action="kill", name="codex")`。
 
-查看状态或卸载：
+以下命令分别查看状态和卸载。
 
 ```sh
 ./bin/agy-codex-swarm status
 ./bin/agy-codex-swarm uninstall
 ```
 
-## 可选：直接命令行启动模式
+## 工作区、审批和故障处理
 
-如果需要一次性隔离运行、输出 `--monitor-file` / `--trace` 或临时指定可选限制（默认全部为 `0` = 不限制）：
+- `workspace="branch"` 或 `"share"` 使用 agy 为该成员创建的目录。目录缺失、指向主项目或与成员 Hook 的 cwd 冲突时停止该成员。默认的 `inherit` 允许使用同一工作目录，请避免多个成员并发编辑同一个文件。
+- 默认沙箱、模型、推理强度和审批策略由 Codex 配置决定。桥接层没有交互式审批界面，需要用户审批的请求会被拒绝。Codex 的原始 stderr 只在本机内存中缓存，模型提示和共享消息使用简短错误信息。
+- 安装模式要求明确的中继配置。旧版通过省略 `relay_model` 表示继承的安装需要重新运行 `install --relay-model inherit`。配置缺失、损坏或桥接不可用时，新的 Codex 添加和切换请求会被拒绝。只有明确的模型错误才触发候选切换。候选按模型 ID 筛选，未查询实时价格。
+- Codex 的 `post_message` 先返回 `queued`。回合结束或等待时才通过原生发帖获取真实序号和唤醒。连续三次未确认的帖子保留在本局内存，Roster 标为 `[unsent]`。请在退出前重新点名该成员以重试。进程退出后无法恢复未发送队列。
+- `read_board` 的 `head` 是最新已提交序号。分页使用 `next_since` 和 `has_more`。同一成员一次只允许一个待恢复的 `swarm_wait`。
+- 只有 agy 写入 `board.jsonl`。桥接层仅投影 `members.json` 的 `model` 和 `last_read_seq`。桥接进程间使用目录锁，提交前检查原始内容是否变化并重试。外部写入者未必使用同一把锁，检查和替换之间仍有很短的竞争窗口。
+
+## 直接命令行启动模式
+
+直接启动支持 `--monitor-file`、`--trace` 和临时限额。未传 `--relay-model` 时沿用前台模型，显式传 `auto` 可使用轻量候选。会话超时、回合、工具和 token 限额默认关闭。两种启动方式默认给 agy 的 PreInvocation Hook 配置 86400 秒超时。直接启动设置会话超时后，Hook 超时取 300 秒和会话超时加 60 秒中的较大值。
 
 ```sh
 ./bin/agy-codex-swarm --project "$PWD" '检查项目入口并向 @gemini 发送评审意见'
@@ -61,6 +67,9 @@ agy
 
 ## 测试与验收
 
+端到端用例还需要 Python 3 和 tmux。脚本使用临时 HOME、真实 CLI 和本机回环模型桩。工作区用例会在临时 Git 仓库运行 Codex 沙箱命令，需要系统允许启动该沙箱。
+
+
 ```sh
 go vet ./...
 go test -race ./...
@@ -68,9 +77,17 @@ go build -o bin/agy-codex-swarm .
 AGY_OFFLINE_BIN="$(command -v agy)" go test -race -count=1 -run TestContractNativeSwarm .
 # 裸 agy + install + /swarm + 动态选模型/中途切模型端到端验收
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare --switch-wait
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode bare --inherit
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode normal --retry-relay
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode normal --conflict
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode repeat
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode steer
 python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin
-python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode kill
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin --workspace branch
+python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode builtin --workspace share
+for mode in kill resume tokens limit
+do
+  python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode "$mode" || break
+done
 ```
