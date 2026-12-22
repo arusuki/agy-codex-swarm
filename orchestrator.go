@@ -36,6 +36,7 @@ type codexSlot struct {
 	deniedThisInv     bool
 	parkRetries       int
 	parkTextOnly      bool
+	workGen           uint64
 	mu                sync.Mutex
 	name              string
 	client            *codexClient
@@ -408,6 +409,10 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 			slot := o.getOrCreateCodexSlot(role)
 			slot.mu.Lock()
 			posted := slot.confirmPost(o.board, false)
+			// Invalidate any in-flight RunOrResumeTurn from this turn so a late
+			// return after cancellation cannot resurrect phaseParking or clobber a
+			// subsequent turn.
+			slot.workGen++
 			// Stop ends the current native turn. Never strand phaseParking across turns,
 			// or the next @mention wake would skip RunOrResumeTurn.
 			switch slot.phase {
@@ -714,6 +719,8 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 		return parkPromptResponse("Already handled mid-turn via steer."), true
 	}
 
+	slot.workGen++
+	gen := slot.workGen
 	slot.phase = phaseWorking
 	slot.relayRetries = 0
 	slot.parkRetries = 0
@@ -732,8 +739,29 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 		slot.noticeSent = true
 		outbox = append(outbox, stoppedNotice)
 	}
-	slot.outbox = outbox
 	slot.coveredSeq = max(slot.coveredSeq, coveredSeq)
+	stale := ctx.Err() != nil || slot.phase != phaseWorking || slot.workGen != gen
+	if stale {
+		if len(outbox) > 0 {
+			slot.outbox = append(slot.outbox, outbox...)
+			slot.undelivered = true
+		}
+		if slot.phase == phaseWorking && slot.workGen == gen {
+			slot.phase = phaseIdle
+			slot.parkRetries = 0
+			slot.parkTextOnly = false
+			slot.resetInvFlagsLocked()
+		}
+		syncSeq := slot.coveredSeq
+		label := slot.rosterLabelLocked()
+		slot.mu.Unlock()
+		slot.client.syncRoster(label, syncSeq)
+		o.publishMonitor(time.Now())
+		return nil, false
+	}
+	if len(outbox) > 0 {
+		slot.outbox = append(slot.outbox, outbox...)
+	}
 	if len(slot.outbox) > 0 {
 		slot.undelivered = false
 		slot.phase = phaseRelaying

@@ -605,6 +605,150 @@ func TestCodexParkTextOnlyDisobeyAndWaitErrorFallbacks(t *testing.T) {
 	slot.mu.Unlock()
 }
 
+func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
+	// Case A: Turn 1 PreInvocation is canceled while blocked in RunOrResumeTurn;
+	// Stop runs before Turn 1 returns. Turn 1 must NOT leave phaseParking stranded
+	// for the next @mention wake.
+	o, _ := setupOrchestrator(t, options{
+		codex:   makeMockCodexScript(t, "steer"), // stays mid-turn until canceled
+		project: t.TempDir(),
+	})
+	defer o.Close()
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	done1 := make(chan struct {
+		resp obj
+		has  bool
+	}, 1)
+	go func() {
+		r, h := o.HandleHook(ctx1, HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+		done1 <- struct {
+			resp obj
+			has  bool
+		}{r, h}
+	}()
+
+	slot := o.getOrCreateCodexSlot("codex")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, _, active, _ := slot.client.Stats()
+		if active && slot.client.Cursor() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, _, _, active, _ := slot.client.Stats(); !active {
+		t.Fatal("Codex turn 1 never became active")
+	}
+
+	// Simulate agy firing Stop while Turn 1 PreInvocation is unwinding from cancellation.
+	o.HandleHook(t.Context(), HookEvent{Event: "Stop", ConversationID: testCodexID, TerminationReason: "USER_CANCELED"})
+	cancel1()
+	res1 := <-done1
+	if res1.has || res1.resp != nil {
+		t.Fatalf("canceled PreInvocation should return empty passthrough, got %v %v", res1.resp, res1.has)
+	}
+	slot.mu.Lock()
+	if slot.phase != phaseIdle {
+		slot.mu.Unlock()
+		t.Fatalf("canceled PreInvocation stranded phase=%v after Stop", slot.phase)
+	}
+	slot.mu.Unlock()
+
+	// Case B: Turn 2 PreInvocation starts right after Stop while Turn 1 is still
+	// holding client.runMu and exits with an unsent outbox post. Turn 1 must NOT
+	// clobber Turn 2's phaseWorking, and Turn 1's outbox post must survive into Turn 2.
+	o2, _ := setupOrchestrator(t, options{
+		codex:   makeMockCodexScript(t, "steer"),
+		project: t.TempDir(),
+	})
+	defer o2.Close()
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	doneA := make(chan struct{}, 1)
+	go func() {
+		o2.HandleHook(ctxA, HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+		doneA <- struct{}{}
+	}()
+	slot2 := o2.getOrCreateCodexSlot("codex")
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, _, active, _ := slot2.client.Stats()
+		if active && slot2.client.Cursor() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Queue an outbox message inside Turn A before it unwinds.
+	slot2.client.mu.Lock()
+	slot2.client.outbox = append(slot2.client.outbox, "@gemini from-canceled-turn")
+	slot2.client.mu.Unlock()
+
+	// Stop invalidates Turn A's workGen; start Turn B immediately while Turn A still holds runMu.
+	o2.HandleHook(t.Context(), HookEvent{Event: "Stop", ConversationID: testCodexID, TerminationReason: "USER_CANCELED"})
+	ctxB, cancelB := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelB()
+	doneB := make(chan struct {
+		resp obj
+		has  bool
+	}, 1)
+	go func() {
+		r, h := o2.HandleHook(ctxB, HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
+		doneB <- struct {
+			resp obj
+			has  bool
+		}{r, h}
+	}()
+
+	// Wait until Turn B has registered its own workGen and phaseWorking.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		slot2.mu.Lock()
+		ph, g := slot2.phase, slot2.workGen
+		slot2.mu.Unlock()
+		if ph == phaseWorking && g >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Cancel Turn A now: Turn A returns and must keep Turn B in phaseWorking and preserve Turn A's outbox!
+	cancelA()
+	<-doneA
+	slot2.mu.Lock()
+	if slot2.phase != phaseWorking || !slot2.undelivered || len(slot2.outbox) != 1 || slot2.outbox[0] != "@gemini from-canceled-turn" {
+		slot2.mu.Unlock()
+		t.Fatalf("Turn A clobbered Turn B or dropped outbox: phase=%v undelivered=%v outbox=%v", slot2.phase, slot2.undelivered, slot2.outbox)
+	}
+	slot2.mu.Unlock()
+
+	// Complete Turn B via steer -> Turn B must enter phaseRelaying with BOTH Turn A's preserved post and Turn B's post!
+	deadline = time.Now().Add(5 * time.Second)
+	steered := false
+	for time.Now().Before(deadline) {
+		// The mock can still accept a steer for A until B's turn/start returns.
+		turns, _, _, active, _ := slot2.client.Stats()
+		if turns == 2 && active && slot2.client.Steer(2, "gemini", "@codex finish turn B") {
+			steered = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !steered {
+		t.Fatal("failed to steer Turn B")
+	}
+	resB := <-doneB
+	if !resB.has || !strings.Contains(jsonString(resB.resp), "SWARM_BRIDGE_RELAY") {
+		t.Fatalf("expected Turn B relay prompt, got %v %v", resB.resp, resB.has)
+	}
+	slot2.mu.Lock()
+	if slot2.phase != phaseRelaying || slot2.undelivered || len(slot2.outbox) != 2 || slot2.outbox[0] != "@gemini from-canceled-turn" || slot2.outbox[1] != "@gemini received steer!" {
+		slot2.mu.Unlock()
+		t.Fatalf("Turn B lost preserved outbox or bad phase: phase=%v undelivered=%v outbox=%v", slot2.phase, slot2.undelivered, slot2.outbox)
+	}
+	slot2.mu.Unlock()
+}
+
 func TestCodexDuplicateSwarmWaitSerialParallelAndPartialFailure(t *testing.T) {
 	o, _ := setupOrchestrator(t, options{})
 	slot := o.getOrCreateCodexSlot("codex")
