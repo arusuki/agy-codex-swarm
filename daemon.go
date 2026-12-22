@@ -466,6 +466,7 @@ func runDaemon(args []string) error {
 	}
 	brainDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
 	orch := NewOrchestrator(ctx, cancel, opts, brainDir, nil)
+	orch.stateDir = dir
 	orch.BindCoordinator(rootCID, artifactDir)
 
 	srv, err := startHookServer(sockPath, key, orch.HandleHook)
@@ -557,6 +558,10 @@ func lookupDaemonByCID(root, cid string) (daemonMeta, bool) {
 	}
 	meta, ok := loadLiveDaemonMeta(filepath.Join(root, shortID))
 	if !ok {
+		dir := filepath.Join(root, shortID)
+		if _, err := os.Stat(workerMarker(dir, cid)); err == nil {
+			return daemonMeta{KeyFile: filepath.Join(dir, "hook.key")}, false
+		}
 		_ = os.Remove(filepath.Join(root, "by-cid", cid))
 		return daemonMeta{}, false
 	}

@@ -236,6 +236,7 @@ func launch(o options) error {
 
 	brainDir := filepath.Join(realHome, ".gemini", "antigravity-cli", "brain")
 	orch := NewOrchestrator(ctx, cancel, o, brainDir, traceFile)
+	orch.stateDir = runDir
 	if err := orch.StartMonitorFile(); err != nil {
 		return err
 	}

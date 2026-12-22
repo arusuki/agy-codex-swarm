@@ -149,6 +149,11 @@ func TestContractNativeSwarm(t *testing.T) {
 		isCoord := ev.ConversationID == coordCID
 		mu.Unlock()
 
+		if isCoord && requestsCodex(ev) {
+			// The test's loopback provider is an explicit inherit relay.
+			// An empty response now correctly blocks unhandled Codex adds.
+			return obj{"decision": "allow", "overwrite": obj{"model": ""}}, true
+		}
 		if !isCoord {
 			switch ev.Event {
 			case "PreToolUse":

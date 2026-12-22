@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -13,6 +14,23 @@ func TestReviewModelCatalogTab(t *testing.T) {
 	rows := parseAgyModelsOutput("gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n")
 	if id, _, err := resolveRelayModel("auto", rows); err != nil || id != "gemini-4-hydrogen-low" {
 		t.Fatalf("id=%q rows=%v err=%v", id, rows, err)
+	}
+}
+
+func TestReviewNoDaemonNoCodexAdd(t *testing.T) {
+	t.Setenv(sessionEnvKey, "")
+	root := filepath.Join(t.TempDir(), "unavailable")
+	if err := os.WriteFile(root, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(daemonRootEnv, root)
+	ev := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	ev.ToolCall.Name = "swarm"
+	ev.ToolCall.Args = obj{"name": "codex", "action": "add", "brief": "work"}
+	var out bytes.Buffer
+	err := runAutoHookClient(strings.NewReader(jsonString(ev)), &out)
+	if err != nil || !strings.Contains(out.String(), `"decision":"deny"`) {
+		t.Error("daemon unavailable but swarm(add,codex) silently passed through")
 	}
 }
 
@@ -93,6 +111,43 @@ func TestReviewWorkerStderrStaysLocal(t *testing.T) {
 	}
 	if strings.Contains(jsonString(relay), "LOCAL_DIAGNOSTIC_MARKER") {
 		t.Error("stderr copied to shared board post payload")
+	}
+}
+
+func TestHookFailureIsolation(t *testing.T) {
+	dir := t.TempDir()
+	socket, key := filepath.Join(dir, "missing.sock"), filepath.Join(dir, "hook.key")
+	ordinary := HookEvent{Event: "PreToolUse", ConversationID: testGemID}
+	ordinary.ToolCall.Name = "read_file"
+	add := HookEvent{Event: "PreToolUse", ConversationID: testCoordID}
+	add.ToolCall.Name = "swarm"
+	add.ToolCall.Args = obj{"action": "add", "name": "codex-a"}
+	worker := ordinary
+	worker.ConversationID = testCodexID
+	if err := writePrivateFile(workerMarker(dir, testCodexID), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Both a missing key and a connection failure must fail closed for
+	// registered workers while tools in unrelated conversations pass through.
+	for _, keyPresent := range []bool{false, true} {
+		if keyPresent {
+			if err := writePrivateFile(key, []byte("key")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, ev := range []HookEvent{ordinary, worker, add} {
+			var out bytes.Buffer
+			if err := postHookToSocket(socket, key, ev, []byte(jsonString(ev)), &out); err != nil {
+				t.Fatal(err)
+			}
+			if ev.ConversationID == testGemID {
+				if out.Len() != 0 {
+					t.Fatal(out.String())
+				}
+			} else if !strings.Contains(out.String(), `"decision":"deny"`) {
+				t.Fatalf("missing deny for %v: %s", ev, out.String())
+			}
+		}
 	}
 }
 

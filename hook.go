@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -105,16 +106,51 @@ func requestsCodex(ev HookEvent) bool {
 	return IsCodexMember(name) && (action == "add" || action == "model")
 }
 
-func postHookToSocket(socket, keyFile string, ev HookEvent, rawIn []byte, out io.Writer) error {
-	keyBytes, err := os.ReadFile(keyFile)
-	if err != nil {
+func bridgeUnavailable(ev HookEvent, out io.Writer) error {
+	if !requestsCodex(ev) {
 		return nil
 	}
-	key := strings.TrimSpace(string(keyBytes))
-	if key == "" {
-		return nil
-	}
+	return json.NewEncoder(out).Encode(obj{"decision": "deny", "reason": "Codex bridge unavailable. Check agy-codex-swarm status and reinstall the hooks before retrying."})
+}
 
+// The per-session marker survives a crashed daemon. A lost connection must
+// never give a previously registered relay worker unrestricted native tools.
+func workerMarker(dir, cid string) string { return filepath.Join(dir, "worker-"+cid) }
+
+func unavailableWorker(ev HookEvent, out io.Writer) error {
+	var response obj
+	switch ev.Event {
+	case "PreToolUse":
+		response = obj{"decision": "deny", "reason": "Codex worker disconnected. No native tools may run as this worker."}
+	case "PreInvocation":
+		response = textParkPromptResponse("Codex worker disconnected.")
+	case "PostInvocation":
+		response = obj{"terminationBehavior": "terminate"}
+	default:
+		return nil
+	}
+	return json.NewEncoder(out).Encode(response)
+}
+
+func postHookToSocket(socket, keyFile string, ev HookEvent, rawIn []byte, out io.Writer) error {
+	registered := func() bool {
+		if !uuidPattern.MatchString(ev.ConversationID) {
+			return false
+		}
+		_, err := os.Stat(workerMarker(filepath.Dir(keyFile), ev.ConversationID))
+		return err == nil
+	}
+	unavailable := func() error {
+		if registered() {
+			return unavailableWorker(ev, out)
+		}
+		return bridgeUnavailable(ev, out)
+	}
+	keyBytes, err := os.ReadFile(keyFile)
+	key := strings.TrimSpace(string(keyBytes))
+	if err != nil || key == "" {
+		return unavailable()
+	}
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if ev.Event == "PreInvocation" {
@@ -133,27 +169,32 @@ func postHookToSocket(socket, keyFile string, ev HookEvent, rawIn []byte, out io
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/hook", bytes.NewReader(rawIn))
 	if err != nil {
-		return nil
+		return unavailable()
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
-		// Fail open (0 bytes stdout) so normal front tools are never bricked by shutdown/glitches.
-		return nil
+		return unavailable()
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNoContent {
+		if ev.Event == "PreToolUse" || ev.Event == "PreInvocation" {
+			return unavailable()
+		}
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
+		if requestsCodex(ev) || registered() {
+			return unavailable()
+		}
 		return errors.New("hook server rejected request")
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil || len(bytes.TrimSpace(body)) == 0 {
-		return nil
+	if err != nil || !json.Valid(body) {
+		return unavailable()
 	}
 	_, err = out.Write(body)
 	return err
@@ -188,7 +229,7 @@ func runAutoHookClient(in io.Reader, out io.Writer) error {
 	}
 	var ev HookEvent
 	if err := json.Unmarshal(rawIn, &ev); err != nil || !uuidPattern.MatchString(ev.ConversationID) {
-		return nil
+		return bridgeUnavailable(ev, out)
 	}
 
 	root := daemonRootDir()
@@ -196,20 +237,25 @@ func runAutoHookClient(in io.Reader, out io.Writer) error {
 	// Fast O(1) lookup for already-known swarm conversations (coordinator, gemini, codex*).
 	if meta, ok := lookupDaemonByCID(root, ev.ConversationID); ok {
 		return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+	} else if meta.KeyFile != "" {
+		return unavailableWorker(ev, out)
 	}
 
 	// Lazily spawn a per-swarm daemon on the first Codex-relevant swarm call!
 	if ev.Event == "PreToolUse" && ev.ToolCall.Name == "swarm" {
+		if meta, ok := discoverDaemonForMember(root, ev.ConversationID); ok {
+			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
+		}
 		action, _ := ev.ToolCall.Args["action"].(string)
 		name, _ := ev.ToolCall.Args["name"].(string)
 		if action == "models" || (action == "add" && IsCodexMember(name)) {
 			meta, err := ensureDaemonForSwarm(root, ev)
 			if err != nil {
-				return nil
+				return bridgeUnavailable(ev, out)
 			}
 			return postHookToSocket(meta.Socket, meta.KeyFile, ev, rawIn, out)
 		}
-		return nil
+		return bridgeUnavailable(ev, out)
 	}
 
 	// Newly spawned swarm members (codex*, gemini) aren't in by-cid yet on their very first hook.

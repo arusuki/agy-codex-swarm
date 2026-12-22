@@ -96,6 +96,7 @@ type Orchestrator struct {
 	opts       options
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
+	stateDir   string
 	brainDir   string
 	board      *BoardStore
 	traceFile  *os.File
@@ -346,6 +347,11 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 		o.mu.Unlock()
 	})
 	s := &codexSlot{name: name, client: client, phase: phaseIdle}
+	if o.stateDir != "" && uuidPattern.MatchString(m.ConversationID) {
+		if err := atomicWriteFile(workerMarker(o.stateDir, m.ConversationID), nil); err != nil {
+			o.Note("worker_registration_failed", "worker", name)
+		}
+	}
 	o.codexSlots[name] = s
 	o.activities[name] = "starting"
 	o.Note("codex_registered", "worker", name, "model", spec.model, "effort", spec.effort)

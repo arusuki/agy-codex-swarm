@@ -722,6 +722,15 @@ func TestCodexAllParkingEntryPointsAndStopReset(t *testing.T) {
 		t.Fatalf("Stop must reset phaseParking to phaseIdle, got %v", slot.phase)
 	}
 	slot.mu.Unlock()
+
+	// 4. unavailableWorker emits text-only park prompt (no swarm_wait) since all tools are denied when disconnected.
+	var out bytes.Buffer
+	if err := unavailableWorker(HookEvent{Event: "PreInvocation", ConversationID: testCodexID}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Reply with OK only") || strings.Contains(out.String(), "swarm_wait") {
+		t.Fatalf("unavailableWorker must request text-only OK park, got %s", out.String())
+	}
 }
 
 func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
