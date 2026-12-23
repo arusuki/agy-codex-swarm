@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const bridgeVersion = "0.3.1"
+const bridgeVersion = "0.4.0"
 
 // CodexModelInfo describes one model reported by `codex app-server` model/list.
 type CodexModelInfo struct {
