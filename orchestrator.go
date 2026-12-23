@@ -32,37 +32,47 @@ type modelRequest struct {
 }
 
 type codexSlot struct {
-	postID            string
-	postPending       bool
-	postAfter         int64
-	undelivered       bool
-	resumeAfterRelay  bool
+	mu         sync.Mutex
+	name       string
+	client     *codexClient
+	phase      relayPhase
+	workGen    uint64
+	noticeSent bool
+	relayState
+	invocationState
+}
+
+// The native relay owns confirmed Codex posts and bridge-generated notices.
+// Its backlog survives a missing native receipt or a cancelled invocation.
+type relayState struct {
+	outbox       []string
+	postID       string
+	postPending  bool
+	postAfter    int64
+	undelivered  bool
+	relayRetries int
+	parkRetries  int
+	parkTextOnly bool
+}
+
+type invocationState struct {
 	waitIDs           map[string]int
 	waitPending       int
 	parkedThisInv     bool
 	waitFailedThisInv bool
 	deniedThisInv     bool
-	parkRetries       int
-	parkTextOnly      bool
-	workGen           uint64
-	mu                sync.Mutex
-	name              string
-	client            *codexClient
-	phase             relayPhase
-	outbox            []string
-	coveredSeq        int64
 	relayedThisInv    bool
-	relayRetries      int
-	noticeSent        bool
 }
 
 func (slot *codexSlot) resetInvFlagsLocked() {
-	slot.relayedThisInv = false
-	slot.waitPending = 0
-	slot.waitIDs = nil
-	slot.parkedThisInv = false
-	slot.waitFailedThisInv = false
-	slot.deniedThisInv = false
+	slot.invocationState = invocationState{}
+}
+
+func (slot *codexSlot) enterIdleLocked() {
+	slot.phase = phaseIdle
+	slot.parkRetries = 0
+	slot.parkTextOnly = false
+	slot.resetInvFlagsLocked()
 }
 
 func (slot *codexSlot) enterParkingLocked() {
@@ -70,33 +80,6 @@ func (slot *codexSlot) enterParkingLocked() {
 	slot.parkRetries = 0
 	slot.parkTextOnly = false
 	slot.resetInvFlagsLocked()
-}
-
-// A direct tool can be cancelled after its wait released the native hook.
-// Pick up subsequent posts before parking, deduplicating a steer or starting
-// another turn. A wake spent relaying those posts still owes Codex its mention.
-func (slot *codexSlot) collectLatePostsLocked() {
-	c := slot.client
-	// Stop can reset the slot to idle before the cancelled hook unwinds.
-	// Its RunOrResumeTurn still owns the outbox until it releases runMu.
-	if slot.phase == phaseWorking || !c.runMu.TryLock() {
-		return
-	}
-	defer c.runMu.Unlock()
-	if slot.phase == phaseParking && slot.resumeAfterRelay {
-		slot.phase = phaseIdle
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if slot.phase == phaseIdle {
-		slot.resumeAfterRelay = len(c.outbox) > 0
-	}
-	if len(c.outbox) > 0 {
-		slot.outbox = append(slot.outbox, c.outbox...)
-		c.outbox = nil
-		slot.coveredSeq = max(slot.coveredSeq, c.cursor)
-		slot.phase = phaseRelaying
-	}
 }
 
 func (slot *codexSlot) rosterLabelLocked() string {
@@ -151,8 +134,6 @@ type Orchestrator struct {
 	modelsLoaded     bool
 	injectModelsNext bool
 	injectNoticeNext string
-	steerMu          sync.Mutex
-	lastSteerAt      int64
 	quietSince       time.Time
 	lastReport       MonitorReport
 	closed           bool
@@ -501,10 +482,7 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 			if len(slot.outbox) > 0 {
 				slot.undelivered = true
 			}
-			slot.phase = phaseIdle
-			slot.parkRetries = 0
-			slot.parkTextOnly = false
-			slot.resetInvFlagsLocked()
+			slot.enterIdleLocked()
 			slot.mu.Unlock()
 			o.mu.Lock()
 			o.injectNoticeNext = fmt.Sprintf("[agy-codex-swarm] @%s stopped because its native workspace or identity could not be verified.", role)
@@ -519,7 +497,7 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 	case "SessionStart":
 		if IsCodexMember(role) {
 			slot := o.getOrCreateCodexSlot(role)
-			slot.client.syncRoster(slot.client.ModelLabel(), 0)
+			slot.client.syncRoster(slot.client.ModelLabel())
 		} else {
 			o.setMemberActivity(role, "working")
 		}
@@ -591,31 +569,18 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 			slot := o.getOrCreateCodexSlot(role)
 			slot.mu.Lock()
 			posted := slot.confirmPost(o.board, false)
-			// Invalidate any in-flight RunOrResumeTurn from this turn so a late
+			// Invalidate any in-flight RunTurn from this turn so a late
 			// return after cancellation cannot resurrect phaseParking or clobber a
 			// subsequent turn.
 			slot.workGen++
-			// Stop ends the current native turn. Never strand phaseParking across turns,
-			// or the next @mention wake would skip RunOrResumeTurn.
-			switch slot.phase {
-			case phaseParking, phaseWorking:
-				slot.phase = phaseIdle
-				slot.parkRetries = 0
-				slot.parkTextOnly = false
-				slot.resetInvFlagsLocked()
-			case phaseRelaying:
-				if len(slot.outbox) > 0 {
-					slot.undelivered = true
-				}
-				slot.phase = phaseIdle
-				slot.resetInvFlagsLocked()
-			default:
-				slot.resetInvFlagsLocked()
+			if slot.phase == phaseRelaying && len(slot.outbox) > 0 {
+				slot.undelivered = true
 			}
+			slot.enterIdleLocked()
 			label := slot.rosterLabelLocked()
-			syncSeq := max(slot.coveredSeq, slot.client.Cursor())
+
 			slot.mu.Unlock()
-			slot.client.syncRoster(label, syncSeq)
+			slot.client.syncRoster(label)
 			if posted {
 				o.steerActiveCodexWorkers()
 			}
@@ -716,7 +681,7 @@ func (o *Orchestrator) finishModelRequest(ev HookEvent) {
 		return
 	}
 	for _, slot := range changed {
-		slot.client.syncRoster(slot.client.ModelLabel(), 0)
+		slot.client.syncRoster(slot.client.ModelLabel())
 		o.Note("codex_model_switch", "worker", slot.name, "model", r.spec.model, "effort", r.spec.effort)
 	}
 }
@@ -846,34 +811,13 @@ func (o *Orchestrator) handleRelayModelError(req *modelRequest, errMsg string) {
 	o.Note("relay_model_blocked", "previous", prev, "error", errMsg)
 }
 
-// steerActiveCodexWorkers checks newly posted board messages and immediately
-// calls turn/steer on any mentioned Codex worker that is currently mid-turn.
+// Each client drains its own coalesced notifications. No hook waits for
+// an app-server RPC, or for another worker's board reply to finish writing.
 func (o *Orchestrator) steerActiveCodexWorkers() {
-	o.steerMu.Lock()
-	defer o.steerMu.Unlock()
-	head := o.board.Head()
-	if head <= o.lastSteerAt {
-		return
-	}
-	targets := o.board.MentionedCodexSince(o.lastSteerAt)
-	o.lastSteerAt = head
 	o.mu.Lock()
-	slots := make(map[string]*codexSlot, len(targets))
-	for name := range targets {
-		if s := o.codexSlots[name]; s != nil {
-			slots[name] = s
-		}
-	}
-	o.mu.Unlock()
-
-	for name, msgs := range targets {
-		slot := slots[name]
-		if slot == nil {
-			continue
-		}
-		for _, m := range msgs {
-			slot.client.Steer(m.Seq, m.Agent, m.Text)
-		}
+	defer o.mu.Unlock()
+	for _, slot := range o.codexSlots {
+		slot.client.notifySteer()
 	}
 }
 
@@ -888,10 +832,7 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 			// Hook caller disconnected/cancelled; never strand phaseParking into
 			// the next turn or clobber a newly started working turn.
 			if slot.phase != phaseWorking {
-				slot.phase = phaseIdle
-				slot.parkRetries = 0
-				slot.parkTextOnly = false
-				slot.resetInvFlagsLocked()
+				slot.enterIdleLocked()
 			}
 			slot.mu.Unlock()
 			return nil, false
@@ -902,13 +843,12 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	}
 	slot := o.getOrCreateCodexSlot(role)
 	slot.mu.Lock()
-	slot.collectLatePostsLocked()
 
 	phase := slot.phase
 
 	if phase == phaseParking {
 		// Two-step parking (after post_message cleared outbox) or bounded retry
-		// inside the same turn: never re-enter RunOrResumeTurn while parking.
+		// inside the same turn: never re-enter RunTurn while parking.
 		retries := slot.parkRetries
 		textOnly := slot.parkTextOnly || retries >= 2
 		slot.resetInvFlagsLocked()
@@ -933,17 +873,8 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 		return relayPromptResponse(), true
 	}
 
-	_ = o.board.Refresh()
-	if phase == phaseIdle && slot.client.ConsumeSteeredWake(o.board.UnreadMention(role)) {
-		slot.enterParkingLocked()
-		slot.coveredSeq = max(slot.coveredSeq, slot.client.Cursor())
-		seq := slot.coveredSeq
-		label := slot.rosterLabelLocked()
-		slot.mu.Unlock()
-		slot.client.syncRoster(label, seq)
-		return parkPromptResponse("Already handled mid-turn via steer."), true
-	}
-
+	// Every native wake gets a turn, including a brief, model switch or
+	// recovery without a new @mention. The native wait uses our read cursor.
 	slot.workGen++
 	gen := slot.workGen
 	slot.phase = phaseWorking
@@ -954,17 +885,20 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	slot.mu.Unlock()
 
 	o.setMemberActivity(role, "working")
-	slot.client.syncRoster(slot.client.ModelLabel(), 0)
+	slot.client.syncRoster(slot.client.ModelLabel())
 	o.publishMonitor(time.Now())
 
-	outbox, coveredSeq, summary, stoppedNotice := slot.client.RunOrResumeTurn(ctx)
-
+	outbox, missing, summary, stoppedNotice := slot.client.RunTurn(ctx)
+	var receiptNotice string
+	if missing > 0 {
+		receiptNotice = fmt.Sprintf("[codex:%s] Withheld %d post(s) without Codex confirmation. Check the board before requesting a repost.", role, missing)
+	}
 	slot.mu.Lock()
 	if stoppedNotice != "" && !slot.noticeSent {
 		slot.noticeSent = true
 		outbox = append(outbox, stoppedNotice)
 	}
-	slot.coveredSeq = max(slot.coveredSeq, coveredSeq)
+
 	stale := ctx.Err() != nil || slot.phase != phaseWorking || slot.workGen != gen
 	if stale {
 		if len(outbox) > 0 {
@@ -972,20 +906,26 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 			slot.undelivered = true
 		}
 		if slot.phase == phaseWorking && slot.workGen == gen {
-			slot.phase = phaseIdle
-			slot.parkRetries = 0
-			slot.parkTextOnly = false
-			slot.resetInvFlagsLocked()
+			slot.enterIdleLocked()
 		}
-		syncSeq := slot.coveredSeq
+
 		label := slot.rosterLabelLocked()
 		slot.mu.Unlock()
-		slot.client.syncRoster(label, syncSeq)
+		if receiptNotice != "" {
+			// The old invocation no longer owns a live relay.
+			o.mu.Lock()
+			o.injectNoticeNext += "\n[agy-codex-swarm] " + receiptNotice
+			o.mu.Unlock()
+		}
+		slot.client.syncRoster(label)
 		o.publishMonitor(time.Now())
 		return nil, false
 	}
-	if len(outbox) > 0 {
-		slot.outbox = append(slot.outbox, outbox...)
+	slot.outbox = append(slot.outbox, outbox...)
+	if receiptNotice != "" {
+		// A parked coordinator needs a native mention. Never relay the
+		// unconfirmed text or repeat the notice on its next invocation.
+		slot.outbox = append(slot.outbox, "@coordinator "+receiptNotice)
 	}
 	if len(slot.outbox) > 0 {
 		slot.undelivered = false
@@ -994,11 +934,11 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 		slot.enterParkingLocked()
 	}
 	nextPhase := slot.phase
-	syncSeq := slot.coveredSeq
+
 	label := slot.rosterLabelLocked()
 	slot.mu.Unlock()
 
-	slot.client.syncRoster(label, syncSeq)
+	slot.client.syncRoster(label)
 	o.publishMonitor(time.Now())
 
 	if nextPhase == phaseRelaying {
@@ -1035,7 +975,7 @@ func (o *Orchestrator) handleCodexPreToolUse(role string, ev HookEvent) (obj, bo
 			}
 			return obj{
 				"decision":  "allow",
-				"overwrite": obj{"since": slot.coveredSeq, "mentions_only": true},
+				"overwrite": obj{"since": slot.client.Cursor(), "mentions_only": true},
 			}, true
 		}
 		slot.deniedThisInv = true
@@ -1060,10 +1000,7 @@ func (slot *codexSlot) confirmPost(board *BoardStore, success bool) bool {
 		for _, m := range board.Messages() {
 			if m.Seq > slot.postAfter && m.Agent == slot.name && m.Text == slot.outbox[0] {
 				success = true
-				slot.client.mu.Lock()
-				slot.client.markReadLocked(m.Seq)
-				slot.coveredSeq = max(slot.coveredSeq, slot.client.cursor)
-				slot.client.mu.Unlock()
+				slot.client.MarkRead(m.Seq)
 				break
 			}
 		}
@@ -1106,6 +1043,7 @@ func (o *Orchestrator) handleCodexPostToolUse(role string, ev HookEvent) (obj, b
 			if ev.Error == "" {
 				slot.parkedThisInv = true
 				if !slot.waitFailedThisInv {
+					// Preserve other outstanding wait IDs until PostInvocation.
 					slot.phase = phaseIdle
 					slot.parkRetries = 0
 					slot.parkTextOnly = false
@@ -1116,10 +1054,10 @@ func (o *Orchestrator) handleCodexPostToolUse(role string, ev HookEvent) (obj, b
 			}
 		}
 	}
-	syncSeq := slot.coveredSeq
+
 	label := slot.rosterLabelLocked()
 	slot.mu.Unlock()
-	slot.client.syncRoster(label, syncSeq)
+	slot.client.syncRoster(label)
 	if posted {
 		o.steerActiveCodexWorkers()
 	}
@@ -1137,18 +1075,15 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 	parked := slot.parkedThisInv
 	waitFailed := slot.waitFailedThisInv
 	denied := slot.deniedThisInv
-	syncSeq := slot.coveredSeq
+
 	label := slot.rosterLabelLocked()
 
 	if parked && !waitFailed {
 		// swarm_wait already completed cleanly in PostToolUse and moved phase to
 		// phaseIdle; passthrough so agy's native wait-check/Stop hooks finalize.
-		slot.phase = phaseIdle
-		slot.parkRetries = 0
-		slot.parkTextOnly = false
-		slot.resetInvFlagsLocked()
+		slot.enterIdleLocked()
 		slot.mu.Unlock()
-		slot.client.syncRoster(label, syncSeq)
+		slot.client.syncRoster(label)
 		return nil, false
 	}
 
@@ -1157,11 +1092,9 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 			// Last post_message just landed in this invocation. Do not terminate on
 			// post_message (Swarm UI would stay stuck on working / "Posting to the
 			// board"); continue to one lightweight parking invocation for swarm_wait.
-			slot.parkRetries = 0
-			slot.parkTextOnly = false
-			slot.resetInvFlagsLocked()
+			slot.enterParkingLocked()
 			slot.mu.Unlock()
-			slot.client.syncRoster(label, syncSeq)
+			slot.client.syncRoster(label)
 			return nil, false
 		}
 		if denied || waitFailed {
@@ -1169,28 +1102,23 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 			if waitFailed {
 				slot.parkTextOnly = true
 			}
-			slot.resetInvFlagsLocked()
 			if slot.parkRetries <= 2 {
+				slot.resetInvFlagsLocked()
 				slot.mu.Unlock()
-				slot.client.syncRoster(label, syncSeq)
+				slot.client.syncRoster(label)
 				return obj{"terminationBehavior": "force_continue"}, true
 			}
-			slot.phase = phaseIdle
-			slot.parkRetries = 0
-			slot.parkTextOnly = false
+			slot.enterIdleLocked()
 			slot.mu.Unlock()
-			slot.client.syncRoster(label, syncSeq)
+			slot.client.syncRoster(label)
 			return obj{"terminationBehavior": "terminate"}, true
 		}
 		// Model either finished parking with a zero-tool text reply (e.g. "OK")
 		// or swarm_wait ran without a PostToolUse receipt. Reset to phaseIdle and
 		// let agy finalize the turn naturally.
-		slot.phase = phaseIdle
-		slot.parkRetries = 0
-		slot.parkTextOnly = false
-		slot.resetInvFlagsLocked()
+		slot.enterIdleLocked()
 		slot.mu.Unlock()
-		slot.client.syncRoster(label, syncSeq)
+		slot.client.syncRoster(label)
 		return nil, false
 	}
 
@@ -1202,8 +1130,8 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 		}
 		if !relayed && len(slot.outbox) > 0 {
 			slot.relayRetries++
-			slot.resetInvFlagsLocked()
 			if slot.relayRetries <= 2 {
+				slot.resetInvFlagsLocked()
 				slot.mu.Unlock()
 				return obj{
 					"terminationBehavior": "force_continue",
@@ -1218,23 +1146,20 @@ func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 			// queue intact for the next invocation instead of forging a board entry.
 			count := len(slot.outbox)
 			slot.undelivered = true
-			slot.phase = phaseIdle
+			slot.enterIdleLocked()
 			slot.mu.Unlock()
 			o.mu.Lock()
 			o.injectNoticeNext += fmt.Sprintf("\n[agy-codex-swarm] @%s has %d unconfirmed board posts. Mention it to retry delivery.", role, count)
 			o.mu.Unlock()
 			o.Note("codex_relay_unconfirmed", "worker", role, "count", count)
-			slot.client.syncRoster("[unsent] "+slot.client.ModelLabel(), syncSeq)
+			slot.client.syncRoster("[unsent] " + slot.client.ModelLabel())
 			return obj{"terminationBehavior": "terminate"}, true
 		}
 	}
 
-	slot.phase = phaseIdle
-	slot.parkRetries = 0
-	slot.parkTextOnly = false
-	slot.resetInvFlagsLocked()
+	slot.enterIdleLocked()
 	slot.mu.Unlock()
-	slot.client.syncRoster(label, syncSeq)
+	slot.client.syncRoster(label)
 	return obj{"terminationBehavior": "terminate"}, true
 }
 
@@ -1359,7 +1284,7 @@ func (o *Orchestrator) publishMonitor(now time.Time) {
 
 	codexStats := map[string]obj{}
 	for name, slot := range o.codexSlots {
-		turns, tools, tokens, _, _ := slot.client.Stats()
+		turns, tools, tokens, _ := slot.client.Stats()
 		stopped, stopReason := slot.client.IsStopped()
 		entry := obj{"turns": turns, "tools": tools, "tokens": tokens, "model": slot.client.ModelLabel(), "stopped": stopped}
 		if stopReason != "" {

@@ -260,7 +260,7 @@ func TestRosterRestoresReadAfterShutdownUnderLock(t *testing.T) {
 	release := holdRosterLock(t, dir)
 	c := o.getOrCreateCodexSlot("codex").client
 	c.threadID, c.model, c.cursor = "thread-a", "model-a", 2
-	c.syncRoster(c.ModelLabel(), c.Cursor())
+	c.syncRoster(c.ModelLabel())
 	o.Close()
 	release()
 	path := filepath.Join(dir, "members.json")

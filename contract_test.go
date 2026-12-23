@@ -244,7 +244,7 @@ func TestContractNativeSwarm(t *testing.T) {
 // TestContractCodexTwoStepPark drives the real Orchestrator + real agy CLI +
 // mock Codex App Server through a multi-round swarm exchange to verify:
 //  1. post_message does NOT terminate the turn; agy proceeds to the parking step;
-//  2. swarm_wait executes with overwritten {since: coveredSeq, mentions_only: true};
+//  2. swarm_wait executes with overwritten {since: cursor, mentions_only: true};
 //  3. codex's transcript.jsonl ends on PLANNER_RESPONSE(swarm_wait) + GENERIC(DONE)
 //     (satisfying Swarm UI's turnEnded() -> waiting & clearing "Posting to the board");
 //  4. after parking, a new @codex mention wakes codex cleanly and resumes Codex turn 2.
@@ -410,7 +410,7 @@ func TestContractCodexTwoStepPark(t *testing.T) {
 	orch := NewOrchestrator(orchCtx, orchCancel, options{
 		project: project,
 		agy:     agyBin,
-		codex:   makeMockCodexScript(t, "wait_resume"),
+		codex:   makeMockCodexScript(t, "wait_finish"),
 		exe:     exe,
 		timeout: 30 * time.Second,
 	}, brainDir, nil)
@@ -471,14 +471,14 @@ func TestContractCodexTwoStepPark(t *testing.T) {
 	slot := orch.getOrCreateCodexSlot("codex")
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		_, _, _, activeTurn, waiting := slot.client.Stats()
+		turns, _, _, activeTurn := slot.client.Stats()
 		slot.mu.Lock()
 		ph := slot.phase
 		slot.mu.Unlock()
 		mu.Lock()
 		parks := codexParkCalls
 		mu.Unlock()
-		if !activeTurn && !waiting && ph == phaseIdle && parks >= 2 {
+		if !activeTurn && turns >= 2 && ph == phaseIdle && parks >= 2 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -489,9 +489,9 @@ func TestContractCodexTwoStepPark(t *testing.T) {
 	hooksSnap := append([]string(nil), codexHooks...)
 	mu.Unlock()
 
-	_, _, _, activeTurn, waiting := slot.client.Stats()
-	if activeTurn || waiting {
-		t.Fatalf("expected Codex turn to resume on round 2 and finish cleanly, got active=%v waiting=%v hooks=%v", activeTurn, waiting, hooksSnap)
+	turns, _, _, activeTurn := slot.client.Stats()
+	if activeTurn || turns < 2 {
+		t.Fatalf("expected Codex thread to resume on round 2 and finish cleanly, got active=%v turns=%v hooks=%v", activeTurn, turns, hooksSnap)
 	}
 	slot.mu.Lock()
 	finalPhase := slot.phase

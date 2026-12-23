@@ -407,23 +407,18 @@ func (s *BoardStore) UnreadMention(memberName string) int64 {
 	return latest
 }
 
-// MentionedCodexSince returns new non-brief messages strictly after sinceSeq
-// that mention any active Codex worker (excluding self-posts).
-func (s *BoardStore) MentionedCodexSince(sinceSeq int64) map[string][]BoardMessage {
+// Each worker scans independently, including its own turn/start window.
+func (s *BoardStore) mentionsSince(name, cid string, since int64) []BoardMessage {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	result := map[string][]BoardMessage{}
+	member, ok := s.members[name]
+	if !ok || member.IsKilled() || member.ConversationID != cid {
+		return nil
+	}
+	var result []BoardMessage
 	for _, msg := range s.messages {
-		if msg.Seq <= sinceSeq || msg.Kind == "brief" {
-			continue
-		}
-		for name, m := range s.members {
-			if !IsCodexMember(name) || m.IsKilled() || msg.Agent == name {
-				continue
-			}
-			if MatchesMention(msg.Text, name) {
-				result[name] = append(result[name], msg)
-			}
+		if msg.Seq > since && msg.Kind != "brief" && msg.Agent != name && MatchesMention(msg.Text, name) {
+			result = append(result, msg)
 		}
 	}
 	return result

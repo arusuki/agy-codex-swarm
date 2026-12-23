@@ -28,7 +28,7 @@ parser.add_argument(
 )
 parser.add_argument("--conflict", action="store_true", help="Pre-populate project/.agents to verify zero mutation")
 parser.add_argument("--workspace", choices=["inherit", "branch", "share"], default="inherit")
-parser.add_argument("--switch-wait", action="store_true", help="Switch while a Codex swarm_wait is outstanding")
+parser.add_argument("--switch-wait", action="store_true", help="Switch after a nonblocking Codex swarm_wait")
 parser.add_argument("--default-effort", action="store_true", help="Switch without an effort and check the configured default")
 parser.add_argument("--inherit", action="store_true", help="Explicitly inherit the coordinator relay model")
 parser.add_argument("--retry-relay", action="store_true", help="Withhold three native post calls, then wake and retry")
@@ -217,6 +217,7 @@ def handle_codex_responses(d):
     if code_mode:
         return code_mode_response(i, d["input"])
 
+    latest = json.dumps(d.get("input", [])[-1:])
     if opt.mode == "bare":
         if i == 0:
             codex_in_turn1.set()
@@ -231,14 +232,15 @@ def handle_codex_responses(d):
                 return sse_codex_tool(i, "swarm_wait", {"since": 2, "mentions_only": True})
             # Otherwise switch after a clean turn completion.
             return sse_codex_done(i)
-        if i == 3:
+        if i == 3 and opt.switch_wait:
+            assert "finish_turn" in latest, latest
+            return sse_codex_done(i)
+        if i == 3 + int(opt.switch_wait):
+            assert "New swarm message" in latest and task_marker in all_inp, latest
             assert d.get("model") == "gpt-6.2-sol", f"Expected mid-session switched model gpt-6.2-sol, got {d.get('model')}"
             assert (d.get("reasoning") or {}).get("effort") == "low", f"Expected switched effort low, got {d.get('reasoning')}"
             note("dynamic_model_switch_verified")
             return sse_codex_tool(i, "read_board", {"since": 3})
-        if i == 4:
-            codex_done.set()
-            return sse_codex_done(i)
         codex_done.set()
         return sse_codex_done(i)
 
@@ -262,6 +264,8 @@ def handle_codex_responses(d):
     if opt.mode == "group-kill":
         if not outputs:
             return sse_codex_tool(i, "read_board", {"since": 0})
+        if "finish_turn" in latest:
+            return sse_codex_done(i)
         return sse_codex_tool(i, "swarm_wait", {"since": 1, "mentions_only": True})
 
     if opt.mode in ("builtin", "nested"):
@@ -298,12 +302,15 @@ def handle_codex_responses(d):
             # Hold inside model response until Gemini posts @codex mid-turn steer!
             assert steer_sent.wait(15), "steer message was never sent"
             time.sleep(0.8)
-            return sse_codex_tool(i, "post_message", {"text": f"@gemini STEER_ACK {ping_num}"})
-        if i == 2:
-            assert "URGENT_STEER" in all_inp, f"Codex never received mid-turn steer: {all_inp[:500]}"
-            note("steer_confirmed")
-            codex_done.set()
             return sse_codex_done(i)
+        if i == 2:
+            assert "message #3 from @gemini" in all_inp and "read_board(since=2)" in all_inp, latest
+            assert "URGENT_STEER" not in all_inp, "steer bypassed read_board"
+            return sse_codex_tool(i, "read_board", {"since": 2})
+        if i == 3:
+            assert "URGENT_STEER" in last, last
+            note("steer_confirmed")
+            return sse_codex_tool(i, "post_message", {"text": f"@gemini STEER_ACK {ping_num}"})
         codex_done.set()
         return sse_codex_done(i)
 
@@ -318,7 +325,12 @@ def handle_codex_responses(d):
         if opt.mode in ("resume", "kill"):
             return sse_codex_done(i)
         return sse_codex_tool(i, "swarm_wait", {"since": 3, "mentions_only": True})
+    if i == 3 and opt.mode not in ("resume", "kill"):
+        assert "finish_turn" in latest, latest
+        return sse_codex_done(i)
     if opt.retry_relay:
+        if "finish_turn" in latest:
+            return sse_codex_done(i)
         # A mid-turn steer can trigger another model request before the
         # previous read_board has produced output. Check the actual receipt.
         pong = f"@codex PONG {ping_num + 7}"
@@ -329,24 +341,24 @@ def handle_codex_responses(d):
         if "retry the unsent post" in last and pong not in all_inp:
             return sse_codex_tool(i, "swarm_wait", {"since": 4, "mentions_only": True})
         return sse_codex_tool(i, "read_board", {"since": 2})
-    if i == 3:
+    wake = 3 if opt.mode == "resume" else 4
+    if i == wake:
+        assert "New swarm message" in latest and task_marker in all_inp, latest
         return sse_codex_tool(i, "read_board", {"since": 3})
-    if opt.mode == "repeat":
-        if i == 4:
-            assert f"@codex PONG {ping_num + 7}" in last, f"missing round 1 pong: {last}"
+    if i == wake + 1:
+        assert f"@codex PONG {ping_num + 7}" in last, f"missing round 1 pong: {last}"
+        if opt.mode == "repeat":
             return sse_codex_tool(i, "post_message", {"text": f"@gemini PING {ping_num + 1}"})
-        if i == 5:
-            return sse_codex_tool(i, "swarm_wait", {"since": 5, "mentions_only": True})
+    if opt.mode == "repeat":
         if i == 6:
-            return sse_codex_tool(i, "read_board", {"since": 5})
+            return sse_codex_tool(i, "swarm_wait", {"since": 5, "mentions_only": True})
         if i == 7:
-            assert f"@codex PONG {ping_num + 8}" in last, f"missing round 2 pong: {last}"
-            codex_done.set()
+            assert "finish_turn" in latest, latest
             return sse_codex_done(i)
-    if i == 4:
-        assert f"@codex PONG {ping_num + 7}" in last, f"missing pong: {last}"
-        codex_done.set()
-        return sse_codex_done(i)
+        if i == 8:
+            assert "New swarm message" in latest and task_marker in all_inp, latest
+            return sse_codex_tool(i, "read_board", {"since": 5})
+        assert i == 9 and f"@codex PONG {ping_num + 8}" in last, last
     codex_done.set()
     return sse_codex_done(i)
 
@@ -816,7 +828,10 @@ try:
     elif opt.mode == "steer":
         assert codex_done.wait(20), f"steer mode did not complete:\n{capture('fail_steer')}"
         assert any(e["tag"] == "steer_confirmed" for e in events), "steer was not observed by Codex"
-        assert any(r.get("event") == "codex_steered" for r in trace_rows()), "missing codex_steered in trace"
+        wait_until(lambda: parked("codex"), "Codex did not park after reading the reminder")
+        assert codex_posts() == [f"@gemini STEER_ACK {ping_num}"], codex_posts()
+        assert sum(r["event"] == "codex_steered" for r in trace_rows()) == 1
+        assert sum(r["event"] == "codex_turn_start" for r in trace_rows()) == 1
     else:
         if opt.retry_relay:
             deadline = time.time() + 12
@@ -849,6 +864,9 @@ try:
             assert "[stopped] gpt-5.4" in p_done, f"Expected [stopped] gpt-5.4 after max-turns:\n{p_done}"
             assert any(r.get("event") == "codex_turn_limit" for r in trace_rows()), "missing codex_turn_limit"
         assert_codex_transcript_idle()
+        if opt.mode == "repeat":
+            assert sum(r["event"] == "codex_turn_start" for r in trace_rows()) == 3
+            assert sum(r["event"] == "codex_thread" for r in trace_rows()) == 1
         note("roster_3_of_3_waiting_ok")
 
     if opt.workspace != "inherit":

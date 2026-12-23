@@ -34,7 +34,7 @@ func TestCancelledTurnWaitsForItsCompletion(t *testing.T) {
 					// A duplicate completion and a delayed pause from the previous
 					// turn arrive while turn/start is still in flight.
 					complete("t1", "interrupted")
-					c.signalPause(turnPause{turnID: "t1", kind: pauseStopped})
+					c.notifyChange()
 				}
 				c.deliverRPC(id, obj{"result": obj{"turn": obj{"id": fmt.Sprintf("t%d", starts)}}})
 			case "turn/interrupt":
@@ -46,7 +46,7 @@ func TestCancelledTurnWaitsForItsCompletion(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		finished := make(chan struct{})
-		go func() { defer close(finished); c.RunOrResumeTurn(ctx) }()
+		go func() { defer close(finished); c.RunTurn(ctx) }()
 		synctest.Wait()
 		cancel()
 		synctest.Wait()
@@ -60,7 +60,7 @@ func TestCancelledTurnWaitsForItsCompletion(t *testing.T) {
 		}
 		complete("t1", "interrupted")
 		<-finished
-		go c.RunOrResumeTurn(t.Context())
+		go c.RunTurn(t.Context())
 		synctest.Wait()
 		if stopped, reason := c.IsStopped(); starts != 2 || stopped || c.turnID != "t2" {
 			t.Fatalf("stale completion ended next turn: starts=%d turn=%s stopped=%v %s", starts, c.turnID, stopped, reason)
@@ -78,10 +78,10 @@ func TestStopWhileToolReplyBlocks(t *testing.T) {
 	}, board, nil, nil)
 	defer c.Stop("done")
 	runDone := make(chan struct{})
-	go func() { defer close(runDone); c.RunOrResumeTurn(t.Context()) }()
+	go func() { defer close(runDone); c.RunTurn(t.Context()) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, calls, _, _, _ := c.Stats()
+		_, calls, _, _ := c.Stats()
 		if calls > 0 {
 			if !c.writeMu.TryLock() {
 				break

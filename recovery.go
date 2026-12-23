@@ -82,9 +82,6 @@ func (o *Orchestrator) restoreWorkers() error {
 	if err := o.board.Refresh(); err != nil {
 		return err
 	}
-	// Existing mentions are handled by the restored worker's next board
-	// read. Only new posts can have arrived during a live turn.
-	o.lastSteerAt = o.board.Head()
 	members := o.board.Members()
 	if len(members) > 0 && members["coordinator"].ConversationID != o.rootCID {
 		return errors.New("swarm coordinator identity mismatch")
@@ -102,11 +99,10 @@ func (o *Orchestrator) restoreWorkers() error {
 			o.injectNoticeNext += fmt.Sprintf("\n[agy-codex-swarm] @%s could not be reattached safely. Add a new Codex worker with a different name.", name)
 			continue
 		}
-		slot.coveredSeq = slot.client.Cursor()
 		// Shutdown may have raced a busy roster. Only replay state from a
 		// binding verified against this coordinator, member and checkout.
-		if label := slot.client.ModelLabel(); slot.coveredSeq > m.LastReadSeq || label != m.Model {
-			slot.client.syncRoster(label, slot.coveredSeq)
+		if label := slot.client.ModelLabel(); slot.client.Cursor() > m.LastReadSeq || label != m.Model {
+			slot.client.syncRoster(label)
 		}
 		o.activities[name] = "waiting"
 	}

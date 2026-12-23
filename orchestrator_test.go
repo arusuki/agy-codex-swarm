@@ -89,7 +89,9 @@ func TestCodexRelayMultiPostAndDisobeyFallback(t *testing.T) {
 	slot.mu.Lock()
 	slot.phase = phaseRelaying
 	slot.outbox = []string{"@gemini msg 1", "@gemini msg 2"}
-	slot.coveredSeq = 1
+	for seq := int64(1); seq <= 1; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	// PreToolUse denies non-post_message tools during relay.
@@ -388,7 +390,7 @@ func TestInstallAndUninstallPreservesUserHooks(t *testing.T) {
 
 func TestCodexTwoStepRelayAndSwarmWaitPark(t *testing.T) {
 	o, _ := setupOrchestrator(t, options{
-		codex:   makeMockCodexScript(t, "wait_resume"),
+		codex:   makeMockCodexScript(t, "wait_finish"),
 		project: t.TempDir(),
 	})
 	defer o.Close()
@@ -399,7 +401,7 @@ func TestCodexTwoStepRelayAndSwarmWaitPark(t *testing.T) {
 		t.Fatalf("expected relay prompt after Codex turn 1, got %v %v", resp, has)
 	}
 	slot := o.getOrCreateCodexSlot("codex")
-	turnsBefore, _, _, _, _ := slot.client.Stats()
+	turnsBefore, _, _, _ := slot.client.Stats()
 	if turnsBefore != 1 {
 		t.Fatalf("expected 1 Codex turn, got %d", turnsBefore)
 	}
@@ -423,23 +425,23 @@ func TestCodexTwoStepRelayAndSwarmWaitPark(t *testing.T) {
 	}
 	slot.mu.Lock()
 	gotPhase := slot.phase
-	gotCovered := slot.coveredSeq
+	gotCovered := slot.client.Cursor()
 	slot.mu.Unlock()
 	if gotPhase != phaseParking || gotCovered < 2 {
-		t.Fatalf("expected phaseParking with coveredSeq>=2, got phase=%v covered=%d", gotPhase, gotCovered)
+		t.Fatalf("expected phaseParking with cursor>=2, got phase=%v covered=%d", gotPhase, gotCovered)
 	}
 
 	// Step 2 of two-step finish: next PreInvocation stays in phaseParking, does NOT
-	// re-enter RunOrResumeTurn, and prompts for swarm_wait.
+	// re-enter RunTurn, and prompts for swarm_wait.
 	resp, has = o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID, InvocationNum: 1})
 	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_PARK") || !strings.Contains(jsonString(resp), "swarm_wait") {
 		t.Fatalf("expected swarm_wait park prompt, got %v %v", resp, has)
 	}
-	if _, _, _, _, waiting := slot.client.Stats(); !waiting {
+	if turns, _, _, active := slot.client.Stats(); turns != 1 || active {
 		t.Fatal("parking PreInvocation unexpectedly resumed Codex before new mention")
 	}
 
-	// PreToolUse allows swarm_wait and overwrites since=coveredSeq, mentions_only=true.
+	// PreToolUse allows swarm_wait and overwrites since=cursor, mentions_only=true.
 	waitEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
 	waitEv.ToolCall.ID = "call-wait-1"
 	waitEv.ToolCall.Name = "swarm_wait"
@@ -455,7 +457,7 @@ func TestCodexTwoStepRelayAndSwarmWaitPark(t *testing.T) {
 
 	// PostToolUse(swarm_wait, error="") immediately advances phase to phaseIdle
 	// so even if PostInvocation never fires (or agy's Stop hook blocks on a new mention),
-	// the next PreInvocation will NOT skip RunOrResumeTurn.
+	// the next PreInvocation will NOT skip RunTurn.
 	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv.ToolCall})
 	slot.mu.Lock()
 	gotPhase = slot.phase
@@ -476,8 +478,8 @@ func TestCodexTwoStepRelayAndSwarmWaitPark(t *testing.T) {
 	if !has || !strings.Contains(jsonString(resp), "SWARM_BRIDGE_PARK") {
 		t.Fatalf("expected direct park prompt after 0-outbox Codex resume, got %v %v", resp, has)
 	}
-	if _, _, _, activeTurn, waiting := slot.client.Stats(); activeTurn || waiting {
-		t.Fatalf("expected Codex turn 1 to have resumed and completed, got active=%v waiting=%v", activeTurn, waiting)
+	if turns, _, _, activeTurn := slot.client.Stats(); activeTurn || turns != 2 {
+		t.Fatalf("expected Codex turn 2 to have completed, got active=%v turns=%d", activeTurn, turns)
 	}
 
 	// Simulate PostToolUse(swarm_wait) WITHOUT PostInvocation -> still transitions to phaseIdle!
@@ -502,7 +504,9 @@ func TestCodexParkTextOnlyDisobeyAndWaitErrorFallbacks(t *testing.T) {
 	slot := o.getOrCreateCodexSlot("codex")
 	slot.mu.Lock()
 	slot.enterParkingLocked()
-	slot.coveredSeq = 3
+	for seq := int64(1); seq <= 3; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
@@ -523,7 +527,9 @@ func TestCodexParkTextOnlyDisobeyAndWaitErrorFallbacks(t *testing.T) {
 	// 2. Denied tool during phaseParking retries with bounded cap instead of terminating on error step.
 	slot.mu.Lock()
 	slot.enterParkingLocked()
-	slot.coveredSeq = 4
+	for seq := int64(1); seq <= 4; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	badTool := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
@@ -574,7 +580,9 @@ func TestCodexParkTextOnlyDisobeyAndWaitErrorFallbacks(t *testing.T) {
 	// 3. Failed swarm_wait (PostToolUse error != "") keeps phaseParking, retries with text-only OK, then parks cleanly.
 	slot.mu.Lock()
 	slot.enterParkingLocked()
-	slot.coveredSeq = 5
+	for seq := int64(1); seq <= 5; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	waitEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
@@ -614,34 +622,26 @@ func TestCodexAllParkingEntryPointsAndStopReset(t *testing.T) {
 	o, _ := setupOrchestrator(t, options{})
 	slot := o.getOrCreateCodexSlot("codex")
 
-	// 1. ConsumeSteeredWake enters phaseParking, allows swarm_wait with coveredSeq, then returns to phaseIdle.
-	seedPost(t, o.board, "gemini", "@codex steered msg")
-	slot.client.mu.Lock()
-	slot.client.markReadLocked(1)
-	slot.client.markReadLocked(2)
-	slot.client.steeredSeq = 2
-	slot.client.steeredPending = 1
-	slot.client.mu.Unlock()
-
-	resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PreInvocation", ConversationID: testCodexID})
-	if !has || !strings.Contains(jsonString(resp), "Already handled mid-turn via steer.") || !strings.Contains(jsonString(resp), "swarm_wait") {
-		t.Fatalf("expected steer park prompt, got %v %v", resp, has)
-	}
+	// 1. Native parking always uses the live, continuous client cursor.
+	seedPost(t, o.board, "gemini", "@codex already read")
+	slot.client.MarkRead(1)
+	slot.enterParkingLocked()
+	slot.client.MarkRead(2)
 	waitEv := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
-	waitEv.ToolCall.ID = "steer-wait"
+	waitEv.ToolCall.ID = "cursor-wait"
 	waitEv.ToolCall.Name = "swarm_wait"
-	resp, has = o.HandleHook(t.Context(), waitEv)
+	resp, has := o.HandleHook(t.Context(), waitEv)
 	if !has || resp["decision"] != "allow" || resp["overwrite"].(obj)["since"] != int64(2) {
-		t.Fatalf("expected swarm_wait allow with since=2 after steer, got %v %v", resp, has)
+		t.Fatalf("expected swarm_wait allow with since=2 after read, got %v %v", resp, has)
 	}
 	o.HandleHook(t.Context(), HookEvent{Event: "PostToolUse", ConversationID: testCodexID, ToolCall: waitEv.ToolCall})
 	if resp, has := o.HandleHook(t.Context(), HookEvent{Event: "PostInvocation", ConversationID: testCodexID}); has || resp != nil {
-		t.Fatalf("expected passthrough after steer swarm_wait, got %v %v", resp, has)
+		t.Fatalf("expected passthrough after read swarm_wait, got %v %v", resp, has)
 	}
 	slot.mu.Lock()
 	if slot.phase != phaseIdle {
 		slot.mu.Unlock()
-		t.Fatalf("expected phaseIdle after steer park, got %v", slot.phase)
+		t.Fatalf("expected phaseIdle after read park, got %v", slot.phase)
 	}
 	slot.mu.Unlock()
 
@@ -734,7 +734,7 @@ func TestCodexAllParkingEntryPointsAndStopReset(t *testing.T) {
 }
 
 func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
-	// Case A: Turn 1 PreInvocation is canceled while blocked in RunOrResumeTurn;
+	// Case A: Turn 1 PreInvocation is canceled while blocked in RunTurn;
 	// Stop runs before Turn 1 returns. Turn 1 must NOT leave phaseParking stranded
 	// for the next @mention wake.
 	o, _ := setupOrchestrator(t, options{
@@ -759,13 +759,13 @@ func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
 	slot := o.getOrCreateCodexSlot("codex")
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		_, _, _, active, _ := slot.client.Stats()
+		_, _, _, active := slot.client.Stats()
 		if active && slot.client.Cursor() == 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, _, _, active, _ := slot.client.Stats(); !active {
+	if _, _, _, active := slot.client.Stats(); !active {
 		t.Fatal("Codex turn 1 never became active")
 	}
 
@@ -801,7 +801,7 @@ func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
 	slot2 := o2.getOrCreateCodexSlot("codex")
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		_, _, _, active, _ := slot2.client.Stats()
+		_, _, _, active := slot2.client.Stats()
 		if active && slot2.client.Cursor() == 1 {
 			break
 		}
@@ -809,7 +809,7 @@ func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
 	}
 	// Queue an outbox message inside Turn A before it unwinds.
 	slot2.client.mu.Lock()
-	slot2.client.outbox = append(slot2.client.outbox, "@gemini from-canceled-turn")
+	slot2.client.posts = append(slot2.client.posts, &turnPost{turnID: slot2.client.turnID, callID: "posted", text: "@gemini from-canceled-turn", state: postConfirmed})
 	slot2.client.mu.Unlock()
 
 	// Stop invalidates Turn A's workGen; start Turn B immediately while Turn A still holds runMu.
@@ -855,8 +855,10 @@ func TestCodexCanceledPreInvocationRacesWithStopAndNextTurn(t *testing.T) {
 	steered := false
 	for time.Now().Before(deadline) {
 		// The mock can still accept a steer for A until B's turn/start returns.
-		turns, _, _, active, _ := slot2.client.Stats()
-		if turns == 2 && active && slot2.client.Steer(2, "gemini", "@codex finish turn B") {
+		turns, _, _, active := slot2.client.Stats()
+		if turns == 2 && active {
+			seedPost(t, o2.board, "gemini", "@codex finish turn B")
+			o2.steerActiveCodexWorkers()
 			steered = true
 			break
 		}
@@ -884,7 +886,9 @@ func TestCodexDuplicateSwarmWaitSerialParallelAndPartialFailure(t *testing.T) {
 	// 1. Serial duplicate [swarm_wait(w1, ok), swarm_wait(w2, ok)]: w2 must also be allowed (no ERROR step).
 	slot.mu.Lock()
 	slot.enterParkingLocked()
-	slot.coveredSeq = 7
+	for seq := int64(1); seq <= 7; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	w1 := HookEvent{Event: "PreToolUse", ConversationID: testCodexID}
@@ -916,7 +920,9 @@ func TestCodexDuplicateSwarmWaitSerialParallelAndPartialFailure(t *testing.T) {
 	// w1's error must NOT be dropped; PostInvocation must recover via text-only OK.
 	slot.mu.Lock()
 	slot.enterParkingLocked()
-	slot.coveredSeq = 8
+	for seq := int64(1); seq <= 8; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	if resp, has := o.HandleHook(t.Context(), w1); !has || resp["decision"] != "allow" {
@@ -950,7 +956,9 @@ func TestCodexDuplicateSwarmWaitSerialParallelAndPartialFailure(t *testing.T) {
 	// w2's success must NOT mask w1's failure or skip OK recovery.
 	slot.mu.Lock()
 	slot.enterParkingLocked()
-	slot.coveredSeq = 9
+	for seq := int64(1); seq <= 9; seq++ {
+		slot.client.MarkRead(seq)
+	}
 	slot.mu.Unlock()
 
 	o.HandleHook(t.Context(), w1)

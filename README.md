@@ -7,7 +7,7 @@
 
 - **原生会话**。安装一次后直接启动 agy。首次添加成员（包括 Gemini）、查询模型或恢复已有团队时启动守护进程。父 agy 退出后自动清理进程和套接字。
 - **成员协作**。用 Alt+S 查看原生 Roster 和模型标签，按 Enter 打开成员轨迹。支持点名唤醒和执行中的 `turn/steer`。
-- **模型选择**。`swarm(action="models")` 在本局首次请求时查询 Codex 模型。添加成员时可指定模型和推理强度，例如 `gpt-6.3-astra:high`。切换已经停在 `swarm_wait` 的成员时，桥接层中断旧回合，在原线程上使用新模型续接。切换时省略推理强度会恢复线程启动时的配置，未配置时使用模型默认值。
+- **模型选择**。`swarm(action="models")` 在本局首次请求时查询 Codex 模型。添加成员时可指定模型和推理强度，例如 `gpt-6.3-astra:high`。新模型从同一线程的下一次 `turn/start` 生效。切换时省略推理强度会恢复线程启动时的配置，未配置时使用模型默认值。
 
 ## 快速开始（推荐：正常 `agy` 直接用 `/swarm`）
 
@@ -74,10 +74,12 @@ agy
 - 按组名执行 `kill` 会根据原生 Roster 的终止状态和成员会话 ID 回收进程。同名前缀的其他活跃成员可以继续工作。
 - 默认沙箱、模型、推理强度和审批策略由 Codex 配置决定。桥接层没有交互式审批界面，需要用户审批的请求会被拒绝。Codex 的原始 stderr 只在本机内存中缓存，模型提示和共享消息使用简短错误信息。
 - 安装模式要求明确的中继配置。旧版通过省略 `relay_model` 表示继承的安装需要重新运行 `install --relay-model inherit`。配置缺失、损坏或桥接不可用时，新的 Codex 添加和切换请求会被拒绝。只有明确的模型错误才触发候选切换。候选按模型 ID 筛选，未查询实时价格。
-- Codex 的 `post_message` 先返回 `queued`。回合结束或等待时才通过原生发帖获取真实序号和唤醒。连续三次未确认的帖子保留在本局内存，Roster 标为 `[unsent]`。请在退出前重新点名该成员以重试。进程退出后无法恢复未发送队列。
-- `read_board` 的 `head` 是最新已提交序号。分页使用 `next_since` 和 `has_more`。桥接层在响应成功写入 Codex 且请求仍有效时确认已读。按序号读取的消息也会参与点名去重，已读位置只推进到连续读完的最后一条。
-- 等待回复时，建议发帖后直接结束回合。下次点名会在同一线程开启新回合。Codex CLI 0.179.0 的 Code Mode 嵌套调用使用 `exec-` 开头的调用 ID，桥接层对这类 `swarm_wait` 在没有未读点名时返回 `next=finish_turn`。请结束回合，让中继先发出本轮全部消息再停泊。已有未读点名时仍返回 `next=read_board`。
-- 直接调用 `swarm_wait` 可在同一回合内等待和恢复。每个成员同时只允许一个待恢复的请求。取消工具只撤销对应等待，回合结束会清理该回合的请求。如果中继停泊后仍有消息入队，下次原生调用会先补发，再处理唤醒它的点名。
+- 等待回复时，建议发帖后直接结束回合。Codex 的 `swarm_wait` 在直接调用和 Code Mode 中都立即返回。有未读点名时按 `next=read_board` 读板，否则按 `next=finish_turn` 结束回合。中继完成发帖后由原生 agy 调用 `swarm_wait` 停泊。下一次唤醒在同一线程开启新回合，每次 `turn/start` 都计入 `--max-turns`。
+- Codex 的 `post_message` 先返回 `queued`。桥接层按收到工具请求的顺序暂存帖子，只有 Codex 通过 `item/completed` 确认成功的帖子才会转交原生中继。正常回合结束后，整批迟到回执共用 1 秒等待时间。取消回合时保留已确认的帖子，放弃未决项。
+- 如果回执超时，中继会在已确认的帖子之后发送一条 `@coordinator` 提示，说明扣留的帖子数量，不包含原文。即使本轮没有其他帖子，这条提示也会触发原生点名。若原调用已失效，桥接层只在协调者下次调用时提示。请核对看板后再决定是否需要补发。
+- 原生 agy 发帖后才有真实序号并唤醒成员。中继连续三次未获原生发帖确认时，帖子留在本局内存，Roster 标为 `[unsent]`。请在退出前重新点名该成员以重试。进程退出后无法恢复未发送队列。
+- 执行期间，桥接层会按成员异步发送 `turn/steer`，只提示新消息的序号、发送者和读板起点。提醒本身不推进已读位置。请调用 `read_board` 获取正文，并按 `next_since` 和 `has_more` 翻页。即使没有新的未读点名，桥接层仍接受原生唤醒，包括首次任务、模型切换和重启恢复。
+- `read_board` 的 `head` 是最新已提交序号。响应写入成功且请求仍有效时才确认已读。按序号读过的消息也会参与提醒去重，已读位置只推进到连续读完的最后一条。
 - 取消正在执行的回合后，桥接层会等待 Codex 确认该回合结束，再复用同一进程。若 10 秒内无法确认，会停止该成员，避免旧回合影响后续任务。
 - 只有 agy 写入 `board.jsonl`。桥接层仅更新 `members.json` 的 `model` 和 `last_read_seq`。桥接进程争用目录锁时，按成员名和会话 ID 合并最新标签与最高已读序号，在后台重试。本进程的未读判断立即生效。守护进程退出时若仍未取得锁，重启后会从通过校验的线程绑定中恢复模型和已读进度。
 - 写入前会重新检查成员身份和原始文件内容。外部写入者未必使用同一把目录锁，检查和替换之间仍有很短的竞争窗口。
@@ -95,7 +97,8 @@ agy
 | 文件 | 职责 |
 |---|---|
 | `board.go` | 轻量 Go Board 状态机，严格对齐 `agy` 原生 `board.jsonl` / `members.json` 结构与 `@mention` 规则 |
-| `codex.go` | 异步 `codex app-server --stdio` JSON-RPC 2.0 客户端：支持 `model/list` 动态模型发现、按成员/按 turn 切模型、并发动态工具、`serverRequest/resolved` 取消与 `turn/steer` |
+| `codex.go` | 异步 `codex app-server --stdio` JSON-RPC 2.0 客户端：支持 `model/list` 动态模型发现、按成员/按 turn 切模型、并发动态工具和回合取消 |
+| `delivery.go` | 按回合收集动态工具回执，按成员串行发送异步点名提醒 |
 | `orchestrator.go` | 统一团队状态机与 Hook 编排器：处理 `codex` / `codex-*` 成员的原生 `PreInvocation` 推理、`PreToolUse` 原样中继与 `PostInvocation` 停泊 |
 | `daemon.go` | `install` / `uninstall` / `status` 与按需懒启动的 per-swarm `_daemon`（监听父 `agy` PID，退出即自动清理） |
 | `recovery.go` | 保存和校验每个 Codex 成员的线程绑定，恢复会话时重建已读位置和模型选择 |
@@ -115,6 +118,6 @@ go build -trimpath -ldflags="-s -w" -o bin/agy-codex-swarm .
 bash tests/e2e.sh bin/agy-codex-swarm
 ```
 
-单独复现一个场景时可使用 `python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode restart`。`resume` 在同一会话内继续下一回合，`restart` 退出并重新启动 agy，`nested` 由 Gemini 首次添加 Codex 助手。其余参数组合见 [tests/e2e.sh](tests/e2e.sh)。
+单独复现一个场景时可使用 `python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode restart`。`repeat` 验证连续三轮共用一个线程，`steer` 验证提醒不含正文且读板后不会额外开启回合，`resume` 检查回合限额，`restart` 退出并重新启动 agy，`nested` 由 Gemini 首次添加 Codex 助手。其余参数组合见 [tests/e2e.sh](tests/e2e.sh)。
 
 `code-cancel` 和 `code-finish` 分别模拟显式取消后台 cell 和结束回合时自动取消。两项测试都在下一次点名前检查原生看板中的消息内容与顺序，再验证新回合读到了点名并重新停泊。

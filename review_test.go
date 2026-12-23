@@ -118,43 +118,7 @@ func TestReviewPostFailure(t *testing.T) {
 	}
 }
 
-func TestReviewSecondWait(t *testing.T) {
-	store := setupTestBoard(t)
-	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{}, store, nil, nil)
-	defer c.Stop("test")
-	c.threadID, c.turnID = "thr", "turn"
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := c.execDynamicTool(ctx, obj{"threadId": "thr", "turnId": "turn", "tool": "swarm_wait", "arguments": obj{"since": 1}})
-			done <- err
-		}()
-		select {
-		case <-c.pauseCh:
-		case err := <-done:
-			if err != nil && ctx.Err() == nil {
-				return
-			} // Explicitly rejecting an overlapping wait is valid.
-			t.Fatalf("wait exited before wake: %v", err)
-		case <-ctx.Done():
-			t.Fatal("no pause notification or explicit error")
-		}
-	}
-	c.mu.Lock()
-	ch := c.wait.resume
-	c.wait = nil
-	c.mu.Unlock()
-	ch <- 2
-	for range 2 {
-		if err := <-done; err != nil {
-			t.Errorf("unresolved wait: %v", err)
-		}
-	}
-}
-
-func TestSparseReadAndQueuedPost(t *testing.T) {
+func TestSparseReadAndUnreadMention(t *testing.T) {
 	store := setupTestBoard(t)
 	seedPost(t, store, "gemini", "@codex do this")
 	seedPost(t, store, "gemini", "other")
@@ -168,10 +132,6 @@ func TestSparseReadAndQueuedPost(t *testing.T) {
 			t.Fatal(err)
 		}
 		return v
-	}
-	post := call("post_message", obj{"text": "queued"})
-	if post["status"] != "queued" || post["seq"] != nil {
-		t.Fatal(post)
 	}
 	page := call("read_board", obj{"since": 0, "seqs": []any{1, 3}})
 	if page["head"] != int64(3) || page["next_since"] != int64(1) || store.UnreadMention("codex") != 2 {
@@ -204,11 +164,11 @@ func TestCodexToCodexSteeringAndReconciliation(t *testing.T) {
 	defer cancel()
 	done := make(chan []string, 1)
 	go func() {
-		out, _, _, _ := receiver.client.RunOrResumeTurn(ctx)
+		out, _, _, _ := receiver.client.RunTurn(ctx)
 		done <- out
 	}()
 	for {
-		_, _, _, active, _ := receiver.client.Stats()
+		_, _, _, active := receiver.client.Stats()
 		if active && receiver.client.Cursor() == 1 {
 			break
 		}
@@ -245,22 +205,6 @@ func TestCodexToCodexSteeringAndReconciliation(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("steer missed")
-	}
-}
-
-func TestSteerAfterUnreadGap(t *testing.T) {
-	store := setupTestBoard(t)
-	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{}, store, nil, nil)
-	defer c.Stop("test")
-	c.markReadLocked(1)
-	c.markReadLocked(3)
-	c.steeredSeq, c.steeredPending = 3, 1
-	if c.ConsumeSteeredWake(3) {
-		t.Fatal("steering seq 3 swallowed unread seq 2")
-	}
-	c.markReadLocked(2)
-	if !c.ConsumeSteeredWake(3) {
-		t.Fatal("failed to deduplicate after the gap was read")
 	}
 }
 

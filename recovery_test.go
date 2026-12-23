@@ -197,7 +197,7 @@ func TestCancelDuringCodexStartup(t *testing.T) {
 			}
 		}, nil)
 	defer c.Stop("done")
-	_, _, summary, _ := c.RunOrResumeTurn(ctx)
+	_, _, summary, _ := c.RunTurn(ctx)
 	if summary != "Codex interrupted" {
 		t.Fatal(summary)
 	}
@@ -216,7 +216,7 @@ func TestCancelUnacknowledgedTurnStart(t *testing.T) {
 	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{project: t.TempDir(), codex: makeMockCodexScript(t, "hold_start")}, setupTestBoard(t), nil, nil)
 	defer c.Stop("done")
 	done := make(chan struct{})
-	go func() { defer close(done); c.RunOrResumeTurn(ctx) }()
+	go func() { defer close(done); c.RunTurn(ctx) }()
 	for {
 		if _, err := os.Stat(filepath.Join(c.project, "turn-started")); err == nil {
 			break

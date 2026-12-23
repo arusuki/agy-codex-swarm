@@ -92,11 +92,42 @@ func TestSteerSkipsDeliveredPages(t *testing.T) {
 		return 0, io.ErrClosedPipe
 	})
 	// Native PostToolUse arrives after the worker has already read both mentions.
-	o.steerActiveCodexWorkers()
+	for _, m := range o.board.mentionsSince(c.name, c.memberCID, 1) {
+		c.steer(t.Context(), "turn", m)
+	}
 	if writes != 0 || c.Cursor() != 2 {
 		t.Fatalf("duplicate steer or lost gap: writes=%d cursor=%d", writes, c.Cursor())
 	}
-	if c.Steer(3, "gemini", "unread gap") || writes != 1 {
+	c.steer(t.Context(), "turn", BoardMessage{Seq: 3, Agent: "gemini"})
+	if writes != 1 {
 		t.Fatal("expected to attempt delivery of the unread gap")
+	}
+}
+
+func TestReadItemDuringWrite(t *testing.T) {
+	for _, mode := range []string{"failed", "completed", "foreign"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				board := setupTestBoard(t)
+				seedPost(t, board, "gemini", "@codex unseen")
+				c := newCodexClient(t.Context(), "codex", modelSpec{}, options{}, board, nil, nil)
+				defer c.Stop("done")
+				c.started, c.threadID, c.turnID, c.cursor = true, "thread", "t1", 1
+				c.stdin = testInput(func(b []byte) (int, error) {
+					id := "read"
+					if mode == "foreign" {
+						id = "different"
+					}
+					toolReceipt(c, "t1", id, "read_board", mode == "completed")
+					return len(b), nil
+				})
+				c.spawnToolCall("rpc", obj{"threadId": "thread", "turnId": "t1", "callId": "read", "tool": "read_board", "arguments": obj{"since": 1}})
+				synctest.Wait()
+				read := mode != "failed"
+				if (c.Cursor() == 2) != read || (board.UnreadMention("codex") == 0) != read {
+					t.Fatalf("cursor=%d unread=%d", c.Cursor(), board.UnreadMention("codex"))
+				}
+			})
+		})
 	}
 }

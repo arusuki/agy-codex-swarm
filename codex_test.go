@@ -44,6 +44,11 @@ func TestHelperCodexAppServer(t *testing.T) {
 	var turnCount int
 	var activeTurn string
 	var sawSteer bool
+	confirm := func(call string) {
+		send(obj{"method": "item/completed", "params": obj{"threadId": threadID, "turnId": activeTurn, "item": obj{
+			"type": "dynamicToolCall", "tool": "post_message", "id": call, "status": "completed", "success": true,
+		}}})
+	}
 
 	for sc.Scan() {
 		var m obj
@@ -99,8 +104,14 @@ func TestHelperCodexAppServer(t *testing.T) {
 				}})
 				time.Sleep(12 * time.Second)
 				os.Exit(1)
-			case "wait_resume":
-				// Call read_board -> post_message -> swarm_wait -> read_board -> complete
+			case "wait_finish":
+				// One complete turn per wake on the same thread.
+				if turnCount > 1 {
+					send(obj{"id": "tc_4", "method": "item/tool/call", "params": obj{
+						"threadId": threadID, "turnId": activeTurn, "callId": "c4", "tool": "read_board", "arguments": obj{"since": 1},
+					}})
+					continue
+				}
 				send(obj{"id": "tc_1", "method": "item/tool/call", "params": obj{
 					"threadId": threadID, "turnId": activeTurn, "callId": "c1",
 					"tool": "read_board", "arguments": obj{"since": 0},
@@ -136,22 +147,23 @@ func TestHelperCodexAppServer(t *testing.T) {
 						"tool": "post_message", "arguments": obj{"text": "@gemini round 1"},
 					}})
 				case "tc_2":
+					confirm("c2")
 					send(obj{"id": "tc_3", "method": "item/tool/call", "params": obj{
 						"threadId": threadID, "turnId": activeTurn, "callId": "c3",
 						"tool": "swarm_wait", "arguments": obj{"since": 2, "mentions_only": true},
 					}})
 				case "tc_3":
-					// Resumed from swarm_wait! Read board and complete turn.
-					send(obj{"id": "tc_4", "method": "item/tool/call", "params": obj{
-						"threadId": threadID, "turnId": activeTurn, "callId": "c4",
-						"tool": "read_board", "arguments": obj{"since": 2},
-					}})
+					if !strings.Contains(jsonString(m["result"]), "finish_turn") {
+						os.Exit(2)
+					}
+					fallthrough
 				case "tc_4":
 					send(obj{"method": "turn/completed", "params": obj{
 						"threadId": threadID, "turn": obj{"id": activeTurn, "status": "completed"},
 					}})
 				case "tc_steer":
 					if sawSteer {
+						confirm("c_steer")
 						send(obj{"method": "turn/completed", "params": obj{
 							"threadId": threadID, "turn": obj{"id": activeTurn, "status": "completed"},
 						}})
@@ -195,10 +207,10 @@ func setupTestBoard(t *testing.T) *BoardStore {
 	return store
 }
 
-func TestCodexClientWaitAndResume(t *testing.T) {
+func TestCodexClientWaitAndNewTurn(t *testing.T) {
 	store := setupTestBoard(t)
 	opts := options{
-		codex:      makeMockCodexScript(t, "wait_resume"),
+		codex:      makeMockCodexScript(t, "wait_finish"),
 		project:    t.TempDir(),
 		codexModel: "gpt-5.4",
 		sandbox:    "read-only",
@@ -208,30 +220,24 @@ func TestCodexClientWaitAndResume(t *testing.T) {
 	c := newCodexClient(t.Context(), "codex", modelSpec{}, opts, store, nil, nil)
 	defer c.Stop("test done")
 
-	// First call runs until Codex calls swarm_wait and returns the queued post!
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	outbox, covered, _, notice := c.RunOrResumeTurn(ctx)
-	if notice != "" || len(outbox) != 1 || outbox[0] != "@gemini round 1" || covered < 1 {
-		t.Fatalf("unexpected pause 1: outbox=%v covered=%d notice=%q", outbox, covered, notice)
+	posts, missing, _, notice := c.RunTurn(ctx)
+	if notice != "" || missing != 0 || len(posts) != 1 || posts[0] != "@gemini round 1" || c.Cursor() != 1 {
+		t.Fatalf("unexpected turn 1: posts=%v missing=%d notice=%q", posts, missing, notice)
 	}
-	turns, _, _, activeTurn, waiting := c.Stats()
-	if turns != 1 || !activeTurn || !waiting {
-		t.Fatalf("expected active turn paused in swarm_wait: turns=%d active=%v waiting=%v", turns, activeTurn, waiting)
+	if turns, _, _, active := c.Stats(); turns != 1 || active {
+		t.Fatal("swarm_wait left a live turn")
 	}
-
-	// Simulate Gemini replying on board.
 	seedPost(t, store, "gemini", "@codex round 2")
+	posts, missing, _, notice = c.RunTurn(ctx)
+	if notice != "" || missing != 0 || len(posts) != 0 || c.Cursor() != 2 {
+		t.Fatal(posts, missing, notice, c.Cursor())
+	}
+	if turns, _, _, active := c.Stats(); turns != 2 || active {
+		t.Fatal("expected completed second turn")
+	}
 
-	// Second call resumes the SAME paused swarm_wait inside Turn 1 (still turns == 1)!
-	outbox2, _, _, notice2 := c.RunOrResumeTurn(ctx)
-	if notice2 != "" || len(outbox2) != 0 {
-		t.Fatalf("unexpected resume result: outbox=%v notice=%q", outbox2, notice2)
-	}
-	turns, _, _, activeTurn, waiting = c.Stats()
-	if turns != 1 || activeTurn || waiting {
-		t.Fatalf("expected Turn 1 completed cleanly: turns=%d active=%v waiting=%v", turns, activeTurn, waiting)
-	}
 }
 
 func TestCodexClientMidTurnSteer(t *testing.T) {
@@ -252,30 +258,27 @@ func TestCodexClientMidTurnSteer(t *testing.T) {
 
 	done := make(chan []string, 1)
 	go func() {
-		outbox, _, _, _ := c.RunOrResumeTurn(ctx)
+		outbox, _, _, _ := c.RunTurn(ctx)
 		done <- outbox
 	}()
 
 	// Wait until turn is active, then steer mid-turn!
-	deadline := time.Now().Add(3 * time.Second)
-	steered := false
-	for time.Now().Before(deadline) {
-		if c.Steer(2, "gemini", "@codex urgent update") {
-			steered = true
-			break
+	for c.Cursor() != 1 {
+		if ctx.Err() != nil {
+			t.Fatal("no initial read")
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	if !steered {
-		t.Fatal("failed to steer active Codex turn")
-	}
+	seedPost(t, store, "gemini", "@codex urgent update")
+	c.notifySteer()
 	outbox := <-done
 	if len(outbox) != 1 || outbox[0] != "@gemini received steer!" {
 		t.Fatalf("unexpected steered outbox: %v", outbox)
 	}
-	if !c.ConsumeSteeredWake(2) || c.ConsumeSteeredWake(2) {
-		t.Fatal("steered wake deduplication did not fire exactly once")
+	if c.Cursor() != 1 || store.UnreadMention("codex") != 2 {
+		t.Fatal("steer acknowledged an unread mention")
 	}
+
 }
 
 func TestCodexClientTokenBudgetAndStderrCapture(t *testing.T) {
@@ -294,7 +297,7 @@ func TestCodexClientTokenBudgetAndStderrCapture(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, _, _, notice := c.RunOrResumeTurn(ctx)
+	_, _, _, notice := c.RunTurn(ctx)
 	if !strings.Contains(notice, "token limit") {
 		t.Fatalf("expected token limit stop notice, got %q", notice)
 	}
@@ -308,7 +311,7 @@ func TestCodexClientTokenBudgetAndStderrCapture(t *testing.T) {
 	optsCrash.maxCodexTokens = 0
 	c2 := newCodexClient(t.Context(), "codex", modelSpec{}, optsCrash, store, nil, nil)
 	defer c2.Stop("test done")
-	_, _, _, notice2 := c2.RunOrResumeTurn(ctx)
+	_, _, _, notice2 := c2.RunTurn(ctx)
 	if !strings.Contains(c2.stderr.String(), "simulated auth failure: token expired") || notice2 == "" || strings.Contains(notice2, "token expired") {
 		t.Fatalf("stderr must be captured locally only, got %q", notice2)
 	}
@@ -334,19 +337,19 @@ func TestParseModelSpecAndResolvedDefault(t *testing.T) {
 	// Verify resolvedModel from thread/start is displayed when model was omitted.
 	store := setupTestBoard(t)
 	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{
-		codex:   makeMockCodexScript(t, "wait_resume"),
+		codex:   makeMockCodexScript(t, "wait_finish"),
 		project: t.TempDir(),
 	}, store, nil, nil)
 	defer c.Stop("done")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, _, _, _ = c.RunOrResumeTurn(ctx)
+	_, _, _, _ = c.RunTurn(ctx)
 	if got := c.ModelLabel(); got != "gpt-default-from-config" {
 		t.Fatalf("expected resolved default model label, got %q", got)
 	}
-	// An outstanding wait still belongs to the old turn until interrupted.
+	// No turn is parked inside Codex.
 	c.SetModel(parseModelSpec("gpt-6.3-astra:high"))
-	if got := c.ModelLabel(); got != "[pending] gpt-6.3-astra (high)" {
+	if got := c.ModelLabel(); got != "gpt-6.3-astra (high)" {
 		t.Fatalf("expected switched model label, got %q", got)
 	}
 }
