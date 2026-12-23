@@ -5,6 +5,7 @@ import (
 	"io"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 type testInput func([]byte) (int, error)
@@ -13,7 +14,7 @@ func (f testInput) Write(b []byte) (int, error) { return f(b) }
 func (testInput) Close() error                  { return nil }
 
 func TestUndeliveredBoardReadSurvivesRestart(t *testing.T) {
-	for _, mode := range []string{"resolved", "resolved-under-lock", "cancel-during-write", "failed-write"} {
+	for _, mode := range []string{"resolved", "resolved-under-lock", "cancel-during-write", "failed-write", "late-failure"} {
 		t.Run(mode, func(t *testing.T) {
 			o, dir := setupOrchestrator(t, options{project: t.TempDir()})
 			o.bindingDir = t.TempDir()
@@ -23,7 +24,7 @@ func TestUndeliveredBoardReadSurvivesRestart(t *testing.T) {
 				release = holdRosterLock(t, dir)
 			}
 			c := o.getOrCreateCodexSlot("codex").client
-			c.threadID, c.model, c.cursor = "thread", "model", 1
+			c.threadID, c.turnID, c.model, c.cursor = "thread", "t1", "model", 1
 			if err := c.saveBinding(); err != nil {
 				t.Fatal(err)
 			}
@@ -38,7 +39,9 @@ func TestUndeliveredBoardReadSurvivesRestart(t *testing.T) {
 					if mode == "failed-write" {
 						return 0, io.ErrClosedPipe
 					}
-					resolve()
+					if mode == "cancel-during-write" {
+						resolve()
+					}
 					return len(b), nil
 				})
 				cancelEarly := mode == "resolved" || mode == "resolved-under-lock"
@@ -47,8 +50,19 @@ func TestUndeliveredBoardReadSurvivesRestart(t *testing.T) {
 						resolve()
 					}
 				}
-				c.spawnToolCall("r", obj{"threadId": "thread", "tool": "read_board", "arguments": obj{"since": 1}})
+				c.spawnToolCall("r", obj{"threadId": "thread", "turnId": "t1", "callId": "read", "tool": "read_board", "arguments": obj{"since": 1}})
 				synctest.Wait()
+				if mode == "late-failure" {
+					if len(c.inFlight) != 0 || len(c.reads) != 1 || c.Cursor() != 1 {
+						t.Fatal("read did not survive RPC cleanup as pending")
+					}
+					toolReceipt(c, "t1", "read", "read_board", false)
+					finishWaitTurn(c, "t1")
+					if len(c.reads) != 0 {
+						t.Fatal("failed read still pending")
+					}
+					toolReceipt(c, "t1", "read", "read_board", true)
+				}
 				if (writes == 0) != cancelEarly || c.Cursor() != 1 || o.board.UnreadMention("codex") != 2 {
 					t.Fatalf("writes=%d cursor=%d unread=%d", writes, c.Cursor(), o.board.UnreadMention("codex"))
 				}
@@ -68,6 +82,59 @@ func TestUndeliveredBoardReadSurvivesRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSharedReadAndPostDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o, _ := setupOrchestrator(t, options{})
+		defer o.Close()
+		c := o.getOrCreateCodexSlot("codex").client
+		c.threadID, c.turnID = "thread", "t1"
+		c.stdin = testInput(func(b []byte) (int, error) { return len(b), nil })
+		c.spawnToolCall("r", obj{"threadId": "thread", "turnId": "t1", "callId": "r", "tool": "read_board", "arguments": obj{"since": 0}})
+		spawnPost(c, 1)
+		synctest.Wait()
+		finishWaitTurn(c, "t1")
+		start := time.Now()
+		_, missing := c.collectPosts(t.Context(), "t1", true)
+		toolReceipt(c, "t1", "r", "read_board", true)
+		if missing != 1 || len(c.reads) != 0 || c.Cursor() != 0 || time.Since(start) != postReceiptTimeout {
+			t.Fatal("expired read must remain unread and share the post deadline")
+		}
+	})
+}
+
+func TestReadReceiptsOutOfOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o, _ := setupOrchestrator(t, options{})
+		defer o.Close()
+		c := o.getOrCreateCodexSlot("codex").client
+		c.threadID, c.turnID, c.cursor = "thread", "t1", 1
+		c.stdin = testInput(func(b []byte) (int, error) { return len(b), nil })
+		seedPost(t, o.board, "gemini", "@codex task")
+		seedPost(t, o.board, "gemini", "@codex next")
+		for id, seqs := range map[string][]any{"all": {2, 3}, "page": {2}, "sparse": {3}} {
+			c.spawnToolCall(id, obj{"threadId": "thread", "turnId": "t1", "callId": id, "tool": "read_board", "arguments": obj{"since": 1, "seqs": seqs}})
+		}
+		synctest.Wait()
+		toolReceipt(c, "other", "all", "read_board", true)
+		toolReceipt(c, "t1", "all", "post_message", true)
+		toolReceipt(c, "t1", "sparse", "read_board", true)
+		toolReceipt(c, "t1", "all", "read_board", false)
+		if c.Cursor() != 1 || !c.readSeqs[3] || c.readSeqs[2] {
+			t.Fatal("overlapping failure lost a successful read or skipped a gap")
+		}
+		finishWaitTurn(c, "t1")
+		go func() {
+			time.Sleep(postReceiptTimeout / 2)
+			toolReceipt(c, "t1", "page", "read_board", true)
+		}()
+		c.collectPosts(t.Context(), "t1", true)
+		synctest.Wait()
+		if c.Cursor() != 3 || o.board.UnreadMention("codex") != 0 || len(c.readSeqs) != 0 {
+			t.Fatal("late success did not fill the contiguous gap")
+		}
+	})
 }
 
 func TestSteerSkipsDeliveredPages(t *testing.T) {
@@ -123,7 +190,7 @@ func TestReadItemDuringWrite(t *testing.T) {
 				})
 				c.spawnToolCall("rpc", obj{"threadId": "thread", "turnId": "t1", "callId": "read", "tool": "read_board", "arguments": obj{"since": 1}})
 				synctest.Wait()
-				read := mode != "failed"
+				read := mode == "completed"
 				if (c.Cursor() == 2) != read || (board.UnreadMention("codex") == 0) != read {
 					t.Fatalf("cursor=%d unread=%d", c.Cursor(), board.UnreadMention("codex"))
 				}

@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const bridgeVersion = "0.4.0"
+const bridgeVersion = "0.4.1"
 
 // CodexModelInfo describes one model reported by `codex app-server` model/list.
 type CodexModelInfo struct {
@@ -118,6 +118,12 @@ func QueryCodexModels(ctx context.Context, codexBin string) ([]CodexModelInfo, e
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()
+	// CommandContext kills the launcher, but its children can retain the
+	// pipes. Unblock the shared lookup even if stdout never reaches EOF.
+	defer context.AfterFunc(qCtx, func() {
+		_ = stdout.Close()
+		_ = stdin.Close()
+	})()
 
 	enc := json.NewEncoder(stdin)
 	if err := enc.Encode(obj{
@@ -144,6 +150,9 @@ func QueryCodexModels(ctx context.Context, codexBin string) ([]CodexModelInfo, e
 					return res, nil
 				}
 			}
+		}
+		if err := qCtx.Err(); err != nil {
+			return nil, err
 		}
 		if err := sc.Err(); err != nil {
 			return nil, err
@@ -307,9 +316,11 @@ func newToolRequest(parent context.Context, params obj) *toolRequest {
 // ID is cleared. A fresh turn replaces this state under runMu and mu.
 type turnState struct {
 	startingTurn bool
+	earlyEnds    map[string]string // turn ID -> status until turn/start identifies the owner
 	turnID       string
 	interrupting string
 	posts        []*turnPost
+	reads        map[readKey]*pendingRead
 	summaries    []string
 	steerCh      chan struct{}
 }
@@ -340,15 +351,13 @@ type codexClient struct {
 	runMu   sync.Mutex
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
-	writeMu sync.Mutex
+	writer  chan struct{} // exclusive stdin access, cancellable while queued
 	stderr  *stderrRing
 	done    chan struct{}
 
 	rpcMu      sync.Mutex
 	nextRPCID  int64
 	pendingRPC map[int64]chan rpcResult
-
-	readMu sync.Mutex // serialize page delivery with cursor updates and steer checks
 
 	mu            sync.Mutex
 	inFlight      map[string]*toolRequest
@@ -401,6 +410,7 @@ func newCodexClient(parentCtx context.Context, name string, spec modelSpec, o op
 		cancel:     cancel,
 		stderr:     newStderrRing(8192),
 		done:       make(chan struct{}),
+		writer:     make(chan struct{}, 1),
 		pendingRPC: map[int64]chan rpcResult{},
 		inFlight:   map[string]*toolRequest{},
 		model:      m,
@@ -516,6 +526,7 @@ func (c *codexClient) ensureStarted(ctx context.Context) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = cleanCodexEnv(c.project)
 	cmd.Stderr = c.stderr
+	cmd.WaitDelay = 2 * time.Second // bound stderr copies inherited by grandchildren
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -526,20 +537,23 @@ func (c *codexClient) ensureStarted(ctx context.Context) error {
 		_ = stdin.Close()
 		return err
 	}
-	// Always acquire writeMu before mu, including when sending tool replies.
-	c.writeMu.Lock()
+	if err := c.acquireWriter(ctx); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return err
+	}
 	// Stop must either prevent launch or observe the complete process and pipe.
 	c.mu.Lock()
 	if c.stopped || c.ctx.Err() != nil || ctx.Err() != nil {
 		c.mu.Unlock()
-		c.writeMu.Unlock()
+		c.releaseWriter()
 		_ = stdin.Close()
 		_ = stdout.Close()
 		return context.Canceled
 	}
 	if err := cmd.Start(); err != nil {
 		c.mu.Unlock()
-		c.writeMu.Unlock()
+		c.releaseWriter()
 		_ = stdin.Close()
 		return err
 	}
@@ -547,7 +561,7 @@ func (c *codexClient) ensureStarted(ctx context.Context) error {
 	c.stdin = stdin
 	c.started = true
 	c.mu.Unlock()
-	c.writeMu.Unlock()
+	c.releaseWriter()
 	go c.readLoop(stdout)
 
 	if err := c.connect(ctx); err != nil {
@@ -568,7 +582,7 @@ func (c *codexClient) connect(parent context.Context) error {
 	}); err != nil {
 		return err
 	}
-	if err := c.send(obj{"method": "initialized"}); err != nil {
+	if err := c.sendContext(ctx, obj{"method": "initialized"}); err != nil {
 		return err
 	}
 
@@ -627,15 +641,53 @@ func (c *codexClient) connect(parent context.Context) error {
 	return nil
 }
 
-func (c *codexClient) send(msg obj) error {
-	return c.sendContext(context.Background(), msg)
+func (c *codexClient) acquireWriter(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	case <-c.done:
+		return c.closedError("write")
+	case c.writer <- struct{}{}:
+	}
+	// Cancellation and the token may have become ready together.
+	if err := ctx.Err(); err != nil {
+		c.releaseWriter()
+		return err
+	}
+	if err := c.ctx.Err(); err != nil {
+		c.releaseWriter()
+		return err
+	}
+	select {
+	case <-c.done:
+		c.releaseWriter()
+		return c.closedError("write")
+	default:
+		return nil
+	}
 }
 
+func (c *codexClient) releaseWriter() { <-c.writer }
+
 func (c *codexClient) sendContext(ctx context.Context, msg obj) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return c.writeLocked(ctx, msg)
+	if err := c.acquireWriter(ctx); err != nil {
+		return err
+	}
+	defer c.releaseWriter()
+	// Only abort a frame on caller cancellation if losing that RPC
+	// already requires retiring the connection. Steers and tool replies
+	// must finish even when the turn or server request ends mid-write.
+	switch msg["method"] {
+	case "initialize", "initialized", "thread/start", "thread/resume", "turn/start", "turn/interrupt":
+		return c.writeLocked(ctx, msg)
+	default:
+		return c.writeLocked(c.ctx, msg)
+	}
 }
+
+const pipeWriteTimeout = 10 * time.Second
 
 func (c *codexClient) writeLocked(ctx context.Context, msg obj) error {
 	if err := ctx.Err(); err != nil {
@@ -644,7 +696,34 @@ func (c *codexClient) writeLocked(ctx context.Context, msg obj) error {
 	if c.stdin == nil {
 		return errors.New("codex stdin closed")
 	}
-	return json.NewEncoder(c.stdin).Encode(msg)
+	pipe, ok := c.stdin.(*os.File)
+	if !ok {
+		return json.NewEncoder(c.stdin).Encode(msg)
+	}
+	// A queued RPC can leave without writing. Once a frame starts, a
+	// partial write makes the stream unsafe to reuse. Bound both cases
+	// without imposing a deadline on the model's response.
+	if err := pipe.SetWriteDeadline(time.Now().Add(pipeWriteTimeout)); err != nil {
+		return err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = pipe.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	err := json.NewEncoder(pipe).Encode(msg)
+	if !stop() {
+		<-interrupted
+	}
+	if err != nil {
+		_ = pipe.Close()
+		c.stdin = nil
+		c.signalHalt(errors.New("Codex stdin write failed"))
+		go c.Stop("Codex stdin write failed")
+	} else {
+		_ = pipe.SetWriteDeadline(time.Time{})
+	}
+	return err
 }
 
 func (c *codexClient) rpc(ctx context.Context, method string, params obj) (obj, error) {
@@ -680,16 +759,7 @@ func (c *codexClient) closedError(op string) error {
 	return fmt.Errorf("Codex App Server closed during %s", op)
 }
 
-func (c *codexClient) readLoop(r io.Reader) {
-	defer func() {
-		if c.cmd != nil {
-			_ = c.cmd.Wait()
-		}
-		c.cancelAllInFlight()
-		close(c.done)
-		c.signalHalt(c.closedError("turn"))
-	}()
-
+func (c *codexClient) readLoop(r io.ReadCloser) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64<<10), 32<<20)
 	for scanner.Scan() {
@@ -713,7 +783,7 @@ func (c *codexClient) readLoop(r io.Reader) {
 				p, _ := m["params"].(obj)
 				c.spawnToolCall(rawID, p)
 			} else {
-				_ = c.send(obj{
+				go c.sendContext(c.ctx, obj{
 					"id":    rawID,
 					"error": obj{"code": -32601, "message": "No unattended approvals or external requests"},
 				})
@@ -724,11 +794,31 @@ func (c *codexClient) readLoop(r io.Reader) {
 		p, _ := m["params"].(obj)
 		c.handleNotification(method, p)
 	}
+	// No further replies are possible. Close the read end before Wait:
+	// on an oversized frame the child may still be blocked writing it.
+	_ = r.Close()
+	reason := c.closedError("turn")
+	if scanner.Err() != nil {
+		reason = errors.New("Codex stdout read failed or frame exceeded 32 MiB")
+	}
+	c.signalHalt(reason)
+	c.cancelAllInFlight()
+	if c.cmd == nil {
+		// Without a child, Stop owns closing done as well.
+		c.Stop(reason.Error())
+		return
+	}
+	// Stop owns the process-group escalation timer and waits for done.
+	// This goroutine alone reaps the process and closes done.
+	go c.Stop(reason.Error())
+	_ = c.cmd.Wait()
+	close(c.done)
 }
 
 func (c *codexClient) deliverRPC(id int64, m obj) {
 	c.rpcMu.Lock()
 	ch := c.pendingRPC[id]
+	delete(c.pendingRPC, id) // a duplicate response cannot block the only reader
 	c.rpcMu.Unlock()
 	if ch == nil {
 		return
@@ -774,34 +864,30 @@ func (c *codexClient) handleNotification(method string, p obj) {
 		tid, _ := turn["id"].(string)
 		status, _ := turn["status"].(string)
 		c.mu.Lock()
-		// A short turn may complete before the turn/start reply is consumed.
-		match := p["threadId"] == c.threadID && tid != "" && tid != c.lastCompleted && (tid == c.turnID || c.startingTurn)
-		intendedInterrupt := c.interrupting == tid && status == "interrupted"
-		if match {
-			// Retire RPC requests now. Post receipts can still arrive later.
-			for key, req := range c.inFlight {
-				if req.params["turnId"] == tid && req.params["threadId"] == c.threadID {
-					c.cancelRequestLocked(key)
-				}
-			}
-			c.steerCh = nil
-			c.lastCompleted = tid
-			c.startingTurn = false
-			c.turnID = ""
-			c.interrupting = ""
-			if status != "completed" && !intendedInterrupt && c.halt == nil {
-				c.halt = errors.New("Codex turn failed or was interrupted")
-			}
-		}
-		c.mu.Unlock()
-		if !match {
+		if p["threadId"] != c.threadID || tid == "" || tid == c.lastCompleted || (!c.startingTurn && tid != c.turnID) {
+			c.mu.Unlock()
 			return
 		}
-		c.note("codex_turn_completed", "turn", tid, "status", status)
-		if status == "completed" || intendedInterrupt {
-			c.setActivity("idle")
+		for key, req := range c.inFlight {
+			if req.params["turnId"] == tid && req.params["threadId"] == c.threadID {
+				c.cancelRequestLocked(key)
+			}
 		}
-		c.notifyChange()
+		if c.startingTurn {
+			// A short turn and a delayed duplicate can both finish before
+			// the start reply. Only that reply can identify our completion.
+			if c.earlyEnds == nil {
+				c.earlyEnds = make(map[string]string)
+			}
+			if _, seen := c.earlyEnds[tid]; !seen {
+				c.earlyEnds[tid] = status
+			}
+			c.mu.Unlock()
+			return
+		}
+		idle := c.finishTurnLocked(tid, status)
+		c.mu.Unlock()
+		c.reportTurnEnd(tid, status, idle)
 
 	case "serverRequest/resolved":
 		c.mu.Lock()
@@ -824,6 +910,26 @@ func (c *codexClient) handleNotification(method string, p obj) {
 			c.addSummary(fmt.Sprintf("edited files (%v)", item["status"]))
 		}
 	}
+}
+
+func (c *codexClient) finishTurnLocked(id, status string) bool {
+	idle := status == "completed" || (c.interrupting == id && status == "interrupted")
+	c.steerCh = nil
+	c.lastCompleted = id
+	c.turnID = ""
+	c.interrupting = ""
+	if !idle && c.halt == nil {
+		c.halt = errors.New("Codex turn failed or was interrupted")
+	}
+	return idle
+}
+
+func (c *codexClient) reportTurnEnd(id, status string, idle bool) {
+	c.note("codex_turn_completed", "turn", id, "status", status)
+	if idle {
+		c.setActivity("idle")
+	}
+	c.notifyChange()
 }
 
 func (c *codexClient) addSummary(line string) {
@@ -907,53 +1013,26 @@ func (c *codexClient) spawnToolCall(rawID any, p obj) {
 			}
 			c.mu.Unlock()
 		}()
-		c.dispatchTool(req, func(val obj, err error) error {
-			msg := obj{"id": rawID, "result": formatDynamicResult(p, val, err)}
-			if err == nil && req.post != nil {
-				return c.replyPost(req, msg)
-			}
-			return c.sendContext(req.ctx, msg)
-		})
+		val, err := c.prepareTool(req)
+		if req.ctx.Err() != nil {
+			return
+		}
+		msg := obj{"id": rawID, "result": formatDynamicResult(p, val, err)}
+		switch {
+		case err == nil && req.post != nil:
+			_ = c.replyPost(req, msg)
+		case err == nil && p["tool"] == "read_board":
+			_ = c.replyRead(req, val["messages"].([]BoardMessage), msg)
+		default:
+			_ = c.sendContext(req.ctx, msg)
+		}
 	}()
-}
-
-// The app-server may resolve a request while we are reading the board or
-// waiting to write stdin. Only a successful, live reply advances the cursor.
-func (c *codexClient) dispatchTool(req *toolRequest, reply func(obj, error) error) {
-	ctx, p := req.ctx, req.params
-	val, err := c.prepareTool(req)
-	if ctx.Err() != nil {
-		return
-	}
-	if err != nil || p["tool"] != "read_board" {
-		_ = reply(val, err)
-		return
-	}
-	if c.deliverRead(ctx, val, reply) {
-		c.syncRoster(c.ModelLabel())
-	}
-}
-
-func (c *codexClient) deliverRead(ctx context.Context, val obj, reply func(obj, error) error) bool {
-	c.readMu.Lock()
-	defer c.readMu.Unlock()
-	if ctx.Err() != nil || reply(val, nil) != nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if ctx.Err() != nil || c.stopped {
-		return false
-	}
-	for _, msg := range val["messages"].([]BoardMessage) {
-		c.markReadLocked(msg.Seq)
-	}
-	return true
 }
 
 func (c *codexClient) validToolLocked(req *toolRequest) bool {
 	turnID, _ := req.params["turnId"].(string)
-	return !c.stopped && c.halt == nil && req.ctx.Err() == nil && req.params["threadId"] == c.threadID &&
+	_, ended := c.earlyEnds[turnID]
+	return !ended && !c.stopped && c.halt == nil && req.ctx.Err() == nil && req.params["threadId"] == c.threadID &&
 		(turnID == c.turnID || c.startingTurn) && (turnID == "" || turnID != c.lastCompleted && turnID != c.interrupting)
 }
 
@@ -1165,26 +1244,45 @@ func (c *codexClient) RunTurn(ctx context.Context) (outbox []string, missing int
 		c.mu.Unlock()
 		startHead := c.board.Head()
 		res, err := c.rpc(ctx, "turn/start", turnParams)
-		if err != nil {
-			if ctx.Err() != nil {
-				// We may have sent turn/start without receiving a turn ID. Never
-				// reuse a process that could be executing an untracked turn.
-				c.Stop("Codex turn/start cancelled")
-				return nil, 0, "Codex interrupted", ""
-			}
-			c.Stop("Codex turn/start failed")
-			return nil, 0, "Codex turn/start failed", fmt.Sprintf("@coordinator [codex:%s] turn/start failed.", c.name)
-		}
 		turnObj, _ := res["turn"].(obj)
 		turnID, _ = turnObj["id"].(string)
-		if turnID == "" {
-			c.Stop("missing Codex turn ID")
-			return nil, 0, "Missing Codex turn ID", fmt.Sprintf("@coordinator [codex:%s] stopped: missing turn ID", c.name)
+		if err != nil || turnID == "" {
+			// Never reuse a process that may be running an untracked turn.
+			// Drain this start's confirmed posts even on cancellation.
+			switch {
+			case ctx.Err() != nil:
+				c.Stop("Codex turn/start cancelled")
+				summary = "Codex interrupted"
+			case err != nil:
+				c.Stop("Codex turn/start failed")
+				summary = "Codex turn/start failed"
+				stoppedNotice = fmt.Sprintf("@coordinator [codex:%s] turn/start failed.", c.name)
+			default:
+				c.Stop("missing Codex turn ID")
+				summary = "Missing Codex turn ID"
+				stoppedNotice = fmt.Sprintf("@coordinator [codex:%s] stopped: missing turn ID", c.name)
+			}
+			outbox, _ = c.collectPosts(ctx, "", false)
+			return outbox, 0, summary, stoppedNotice
 		}
 		c.mu.Lock()
 		c.startingTurn = false
 		c.turns++
-		if c.lastCompleted != turnID {
+		before := c.cursor
+		for key, read := range c.reads {
+			if key.turn != turnID {
+				delete(c.reads, key)
+			} else if read.confirmed {
+				c.commitReadLocked(key, read)
+			}
+		}
+		advanced := c.cursor > before
+		status, ended := c.earlyEnds[turnID]
+		c.earlyEnds = nil
+		var idle bool
+		if ended {
+			idle = c.finishTurnLocked(turnID, status)
+		} else {
 			c.turnID = turnID
 			c.steerCh = make(chan struct{}, 1)
 			go c.steerLoop(steerCtx, turnID, startHead, c.steerCh)
@@ -1195,6 +1293,12 @@ func (c *codexClient) RunTurn(ctx context.Context) (outbox []string, missing int
 		}
 		c.mu.Unlock()
 		c.note("codex_turn_start", "turn", turnID, "count", turns+1, "model", turnModel, "effort", turnEffort)
+		if advanced {
+			c.syncRoster(c.ModelLabel())
+		}
+		if ended {
+			c.reportTurnEnd(turnID, status, idle)
+		}
 	}
 
 	err := c.awaitTurn(ctx, turnID)
@@ -1267,11 +1371,13 @@ func (c *codexClient) closeInput() {
 	tid := c.threadID
 	turnID := c.turnID
 	c.mu.Unlock()
+	// Stop has already cancelled c.ctx. Reserve stdin for the final
+	// interrupt and close together, independently of normal senders.
+	c.writer <- struct{}{}
+	defer c.releaseWriter()
 	if tid != "" && turnID != "" {
-		_ = c.send(obj{"id": "interrupt", "method": "turn/interrupt", "params": obj{"threadId": tid, "turnId": turnID}})
+		_ = c.writeLocked(context.Background(), obj{"id": "interrupt", "method": "turn/interrupt", "params": obj{"threadId": tid, "turnId": turnID}})
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	if c.stdin != nil {
 		_ = c.stdin.Close()
 		c.stdin = nil

@@ -48,6 +48,7 @@ type relayState struct {
 	outbox       []string
 	postID       string
 	postPending  bool
+	postStarted  bool // keep the first send boundary across retries of this queue entry
 	postAfter    int64
 	undelivered  bool
 	relayRetries int
@@ -123,6 +124,7 @@ type Orchestrator struct {
 	relayBlocked     bool
 	relayBlockReason string
 	queryAgyModelsFn func(context.Context, string) ([]AgyModelInfo, error)
+	lookupModelsFn   func(context.Context, string) ([]CodexModelInfo, error)
 	modelWaitTimeout time.Duration
 	frontCalls       int
 	activities       map[string]string // member name -> working | waiting | stopped | unknown
@@ -132,6 +134,7 @@ type Orchestrator struct {
 	workerModels     map[string]modelSpec // per-worker dynamically chosen Codex model/effort
 	cachedModels     []CodexModelInfo
 	modelsLoaded     bool
+	modelsLoading    chan struct{}
 	injectModelsNext bool
 	injectNoticeNext string
 	quietSince       time.Time
@@ -150,6 +153,7 @@ func NewOrchestrator(ctx context.Context, cancel context.CancelCauseFunc, opts o
 		relayModel:       opts.relayModel,
 		failedRelays:     map[string]bool{},
 		queryAgyModelsFn: QueryAgyModels,
+		lookupModelsFn:   QueryCodexModels,
 		activities:       map[string]string{},
 		codexSlots:       map[string]*codexSlot{},
 		workerModels:     map[string]modelSpec{},
@@ -413,26 +417,44 @@ func (o *Orchestrator) getOrCreateCodexSlot(name string) *codexSlot {
 	return s
 }
 
+// The session owns the query. Cancelling one waiter must not cancel
+// discovery for the next coordinator invocation. Failures are retryable.
+func (o *Orchestrator) startModelLookupLocked() {
+	if o.modelsLoaded || o.modelsLoading != nil {
+		return
+	}
+	ready := make(chan struct{})
+	o.modelsLoading = ready
+	go func() {
+		models, err := o.lookupModelsFn(o.ctx, o.opts.codex)
+		o.mu.Lock()
+		o.modelsLoading = nil
+		if err == nil {
+			o.cachedModels = models
+			o.modelsLoaded = true
+		}
+		close(ready)
+		o.mu.Unlock()
+		if err != nil {
+			o.Note("codex_models_error", "error", err.Error())
+		}
+	}()
+}
+
 func (o *Orchestrator) getCodexModels(ctx context.Context) []CodexModelInfo {
 	o.mu.Lock()
-	if o.modelsLoaded {
-		out := append([]CodexModelInfo(nil), o.cachedModels...)
+	o.startModelLookupLocked()
+	if ready := o.modelsLoading; ready != nil {
 		o.mu.Unlock()
-		return out
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ready:
+		}
+		o.mu.Lock()
 	}
-	bin := o.opts.codex
-	o.mu.Unlock()
-
-	models, err := QueryCodexModels(ctx, bin)
-	if err != nil {
-		o.Note("codex_models_error", "error", err.Error())
-		return nil
-	}
-	o.mu.Lock()
-	o.cachedModels = models
-	o.modelsLoaded = true
-	o.mu.Unlock()
-	return models
+	defer o.mu.Unlock()
+	return append([]CodexModelInfo(nil), o.cachedModels...)
 }
 
 func formatCodexModelsNote(models []CodexModelInfo) string {
@@ -547,10 +569,10 @@ func (o *Orchestrator) HandleHook(ctx context.Context, ev HookEvent) (obj, bool)
 		return o.handleNativePostToolUse(role, ev)
 
 	case "PostInvocation":
-		o.recordFrontInvocation(role)
 		if IsCodexMember(role) {
 			return o.handleCodexPostInvocation(role)
 		}
+		o.recordFrontInvocation(role)
 		// Tool receipts precede PostInvocation. Discard an orphaned
 		// request so a cancelled/denied call cannot poison later switches.
 		o.mu.Lock()
@@ -726,8 +748,8 @@ func (o *Orchestrator) handleNativePostToolUse(role string, ev HookEvent) (obj, 
 			if role == "coordinator" {
 				o.mu.Lock()
 				o.injectModelsNext = true
+				o.startModelLookupLocked()
 				o.mu.Unlock()
-				go func() { _ = o.getCodexModels(o.ctx) }()
 			}
 		case "kill":
 			if ev.Error == "" && IsCodexMember(name) {
@@ -949,6 +971,13 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 
 func (o *Orchestrator) handleCodexPreToolUse(role string, ev HookEvent) (obj, bool) {
 	slot := o.getOrCreateCodexSlot(role)
+	posted := false
+	defer func() {
+		if posted {
+			slot.client.syncRoster(slot.client.ModelLabel())
+			o.steerActiveCodexWorkers()
+		}
+	}()
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
@@ -956,9 +985,20 @@ func (o *Orchestrator) handleCodexPreToolUse(role string, ev HookEvent) (obj, bo
 		if err := o.board.Refresh(); err != nil {
 			return obj{"decision": "deny", "reason": "Board unavailable, retry later."}, true
 		}
+		// A previous attempt may have committed after Stop/PostInvocation
+		// checked the board. Reconcile before authorizing another write.
+		if slot.postStarted {
+			posted = slot.reconcilePost(o.board, false)
+			if len(slot.outbox) == 0 {
+				return obj{"decision": "deny", "reason": "Post already delivered."}, true
+			}
+		}
+		if !slot.postStarted {
+			slot.postAfter = o.board.Head()
+			slot.postStarted = true
+		}
 		slot.postPending = true
 		slot.postID = ev.ToolCall.ID
-		slot.postAfter = o.board.Head()
 		return obj{
 			"decision":  "allow",
 			"overwrite": obj{"text": slot.outbox[0]},
@@ -996,21 +1036,27 @@ func (slot *codexSlot) confirmPost(board *BoardStore, success bool) bool {
 	if !slot.postPending || len(slot.outbox) == 0 {
 		return false
 	}
-	if err := board.Refresh(); err == nil {
-		for _, m := range board.Messages() {
-			if m.Seq > slot.postAfter && m.Agent == slot.name && m.Text == slot.outbox[0] {
-				success = true
-				slot.client.MarkRead(m.Seq)
-				break
-			}
-		}
-	} else if !success {
+	slot.postPending = false
+	if err := board.Refresh(); err != nil && !success {
 		return false
 	}
-	slot.postPending = false
+	return slot.reconcilePost(board, success)
+}
+
+// Called under slot.mu, after refreshing the native board. The boundary
+// belongs to the queue head, even when two adjacent posts have equal text.
+func (slot *codexSlot) reconcilePost(board *BoardStore, success bool) bool {
+	for _, m := range board.Messages() {
+		if m.Seq > slot.postAfter && m.Agent == slot.name && m.Text == slot.outbox[0] {
+			success = true
+			slot.client.MarkRead(m.Seq)
+			break
+		}
+	}
 	if !success {
 		return false
 	}
+	slot.postStarted = false
 	slot.outbox = slot.outbox[1:]
 	slot.relayedThisInv = true
 	slot.relayRetries = 0
@@ -1067,6 +1113,13 @@ func (o *Orchestrator) handleCodexPostToolUse(role string, ev HookEvent) (obj, b
 func (o *Orchestrator) handleCodexPostInvocation(role string) (obj, bool) {
 	slot := o.getOrCreateCodexSlot(role)
 	slot.mu.Lock()
+	// Our PreInvocation has not returned yet, so this completion belongs
+	// to an older invocation. Stop can still cancel the current one.
+	if slot.phase == phaseWorking {
+		slot.mu.Unlock()
+		return nil, false
+	}
+	defer o.recordFrontInvocation(role)
 	if slot.confirmPost(o.board, false) {
 		defer o.steerActiveCodexWorkers()
 	}

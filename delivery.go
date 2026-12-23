@@ -22,6 +22,59 @@ type turnPost struct {
 	state          postState
 }
 
+type readKey struct{ turn, call string }
+
+type pendingRead struct {
+	seqs      []int64
+	confirmed bool // receipt preceded the turn/start response
+}
+
+// Writing a page to stdin doesn't mean that Codex delivered it to the
+// caller. Retain just its sequence numbers until the item's final receipt.
+func (c *codexClient) replyRead(req *toolRequest, page []BoardMessage, msg obj) error {
+	if err := c.acquireWriter(req.ctx); err != nil {
+		return err
+	}
+	defer c.releaseWriter()
+	turn, _ := req.params["turnId"].(string)
+	call, _ := req.params["callId"].(string)
+	key := readKey{turn, call}
+	read := &pendingRead{seqs: make([]int64, len(page))}
+	for i, m := range page {
+		read.seqs[i] = m.Seq
+	}
+	c.mu.Lock()
+	if !c.validToolLocked(req) {
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	if turn != "" && call != "" && len(page) > 0 && c.reads[key] == nil {
+		if c.reads == nil {
+			c.reads = make(map[readKey]*pendingRead)
+		}
+		c.reads[key] = read
+	}
+	c.mu.Unlock()
+	// Finish the frame even if the individual RPC is retired during Write.
+	err := c.writeLocked(c.ctx, msg)
+	if err != nil {
+		c.mu.Lock()
+		if c.reads[key] == read && !read.confirmed {
+			delete(c.reads, key)
+			c.notifyChange()
+		}
+		c.mu.Unlock()
+	}
+	return err
+}
+
+func (c *codexClient) commitReadLocked(key readKey, read *pendingRead) {
+	delete(c.reads, key)
+	for _, seq := range read.seqs {
+		c.markReadLocked(seq)
+	}
+}
+
 // Reserve in readLoop order, before tool goroutines can race for stdin.
 // The receipt belongs to the turn even after the JSON-RPC request retires.
 func (c *codexClient) reservePostLocked(req *toolRequest) {
@@ -42,8 +95,10 @@ func (c *codexClient) reservePostLocked(req *toolRequest) {
 }
 
 func (c *codexClient) replyPost(req *toolRequest, msg obj) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if err := c.acquireWriter(req.ctx); err != nil {
+		return err
+	}
+	defer c.releaseWriter()
 	c.mu.Lock()
 	if req.post.state != postReserved {
 		c.mu.Unlock()
@@ -59,7 +114,7 @@ func (c *codexClient) replyPost(req *toolRequest, msg obj) error {
 	// write error or the item outcome can reject this post, not RPC cleanup.
 	req.post.state = postPending
 	c.mu.Unlock()
-	err := c.writeLocked(req.ctx, msg)
+	err := c.writeLocked(c.ctx, msg)
 	if err != nil {
 		c.mu.Lock()
 		// A matching item receipt may already have settled this post.
@@ -83,7 +138,14 @@ func (c *codexClient) completeTool(params, item obj) {
 	// status should retire the request immediately, even without success.
 	failed := status != "completed" || item["success"] == false
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	before := c.cursor
+	defer func() {
+		advanced := c.cursor > before
+		c.mu.Unlock()
+		if advanced {
+			c.syncRoster(c.ModelLabel())
+		}
+	}()
 	if params["threadId"] != c.threadID {
 		return
 	}
@@ -94,6 +156,21 @@ func (c *codexClient) completeTool(params, item obj) {
 				c.cancelRequestLocked(key)
 			}
 		}
+	}
+	if item["tool"] == "read_board" {
+		key := readKey{turn, call}
+		if read := c.reads[key]; read != nil && !read.confirmed {
+			switch {
+			case failed || c.stopped || c.interrupting == turn:
+				delete(c.reads, key)
+			case c.startingTurn:
+				read.confirmed = true
+			default:
+				c.commitReadLocked(key, read)
+			}
+			c.notifyChange()
+		}
+		return
 	}
 	if item["tool"] != "post_message" {
 		return
@@ -113,21 +190,29 @@ func (c *codexClient) completeTool(params, item obj) {
 
 const postReceiptTimeout = time.Second
 
+func (c *codexClient) awaitingReceiptsLocked(turn string) bool {
+	for key := range c.reads {
+		if key.turn == turn {
+			return true
+		}
+	}
+	for _, p := range c.posts {
+		if p.turnID == turn && p.state == postPending {
+			return true
+		}
+	}
+	return false
+}
+
 // Only the turn owner waits. readLoop must remain free to deliver late items.
 // A single deadline covers the entire batch, regardless of receipt order.
 func (c *codexClient) collectPosts(ctx context.Context, turn string, completed bool) (posts []string, missing int) {
-	wait := completed
-	var timer *time.Timer
 	c.mu.Lock()
-	for _, p := range c.posts {
-		if p.turnID != turn {
-			continue
-		}
-		for wait && p.state == postPending {
-			if timer == nil {
-				timer = time.NewTimer(postReceiptTimeout)
-				defer timer.Stop()
-			}
+	if completed && c.awaitingReceiptsLocked(turn) {
+		timer := time.NewTimer(postReceiptTimeout)
+		defer timer.Stop()
+		wait := true
+		for wait && c.awaitingReceiptsLocked(turn) {
 			c.mu.Unlock()
 			select {
 			case <-c.changed:
@@ -142,6 +227,15 @@ func (c *codexClient) collectPosts(ctx context.Context, turn string, completed b
 			}
 			c.mu.Lock()
 		}
+	}
+	// Unconfirmed reads stay unread. Never roll back an overlapping page.
+	c.reads = nil
+	for _, p := range c.posts {
+		// On a failed start we have no response ID, but still own the
+		// confirmed posts in this start's isolated batch.
+		if turn != "" && p.turnID != turn {
+			continue
+		}
 		switch p.state {
 		case postConfirmed:
 			posts = append(posts, p.text)
@@ -151,6 +245,9 @@ func (c *codexClient) collectPosts(ctx context.Context, turn string, completed b
 		}
 	}
 	c.posts = nil
+	if c.startingTurn {
+		c.turnState = turnState{}
+	}
 	c.mu.Unlock()
 	if missing > 0 {
 		if !completed || ctx.Err() != nil || c.ctx.Err() != nil {
@@ -200,13 +297,11 @@ func (c *codexClient) steerLoop(ctx context.Context, turn string, since int64, w
 // Only a delivered read acknowledges a mention. A successful steer is a
 // prompt to read from the contiguous cursor, never proof of consumption.
 func (c *codexClient) steer(parent context.Context, turn string, m BoardMessage) {
-	c.readMu.Lock()
 	c.mu.Lock()
 	tid, cursor := c.threadID, c.cursor
 	skip := c.stopped || tid == "" || turn == "" || c.turnID != turn || c.interrupting != "" ||
 		m.Seq <= cursor || c.readSeqs[m.Seq]
 	c.mu.Unlock()
-	c.readMu.Unlock()
 	if skip || parent.Err() != nil {
 		return
 	}

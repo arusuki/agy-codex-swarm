@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,18 +13,58 @@ import (
 	"time"
 )
 
+func TestModelLookupCancellationWithInheritedPipes(t *testing.T) {
+	// The launcher dies on cancellation. Its child inherits stdout and
+	// waits for stdin to close, so killing only the launcher is insufficient.
+	bin := filepath.Join(t.TempDir(), "codex")
+	const script = `#!/bin/sh
+read -r request || exit 1
+exec 3<&0
+cat <&3 &
+echo ready > "$0.ready"
+wait
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := QueryCodexModels(ctx, bin)
+		done <- err
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(bin + ".ready"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("launcher did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected lookup error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("model lookup stuck waiting for inherited stdout")
+	}
+}
+
 // Unit tests without a subprocess consume the tool result directly.
 func (c *codexClient) execDynamicTool(ctx context.Context, p obj) (obj, error) {
-	var result obj
-	err := ctx.Err()
 	req := newToolRequest(ctx, p)
 	defer req.cancel()
-	c.dispatchTool(req, func(v obj, e error) error {
-		result, err = v, e
-		return nil
-	})
-	if result == nil && err == nil {
-		err = ctx.Err()
+	result, err := c.prepareTool(req)
+	if err == nil && p["tool"] == "read_board" {
+		for _, msg := range result["messages"].([]BoardMessage) {
+			c.MarkRead(msg.Seq)
+		}
+		c.syncRoster(c.ModelLabel())
 	}
 	return result, err
 }
@@ -44,9 +85,9 @@ func TestHelperCodexAppServer(t *testing.T) {
 	var turnCount int
 	var activeTurn string
 	var sawSteer bool
-	confirm := func(call string) {
+	confirm := func(call, tool string) {
 		send(obj{"method": "item/completed", "params": obj{"threadId": threadID, "turnId": activeTurn, "item": obj{
-			"type": "dynamicToolCall", "tool": "post_message", "id": call, "status": "completed", "success": true,
+			"type": "dynamicToolCall", "tool": tool, "id": call, "status": "completed", "success": true,
 		}}})
 	}
 
@@ -97,6 +138,15 @@ func TestHelperCodexAppServer(t *testing.T) {
 			send(obj{"id": id, "result": obj{"turn": obj{"id": activeTurn}}})
 
 			switch mode {
+			case "oversize":
+				// More than one scanner buffer without a newline. The parent
+				// must stop the writer even though it cannot read this line.
+				block := strings.Repeat("x", 1<<20)
+				for range 34 {
+					if _, err := os.Stdout.WriteString(block); err != nil {
+						os.Exit(0)
+					}
+				}
 			case "stall_stdin":
 				send(obj{"id": "blocked", "method": "item/tool/call", "params": obj{
 					"threadId": threadID, "turnId": activeTurn,
@@ -141,13 +191,16 @@ func TestHelperCodexAppServer(t *testing.T) {
 			// Handle responses to our server-initiated item/tool/call requests!
 			if method == "" && id != nil {
 				switch id {
+				case "tc_s0":
+					confirm("cs0", "read_board")
 				case "tc_1":
+					confirm("c1", "read_board")
 					send(obj{"id": "tc_2", "method": "item/tool/call", "params": obj{
 						"threadId": threadID, "turnId": activeTurn, "callId": "c2",
 						"tool": "post_message", "arguments": obj{"text": "@gemini round 1"},
 					}})
 				case "tc_2":
-					confirm("c2")
+					confirm("c2", "post_message")
 					send(obj{"id": "tc_3", "method": "item/tool/call", "params": obj{
 						"threadId": threadID, "turnId": activeTurn, "callId": "c3",
 						"tool": "swarm_wait", "arguments": obj{"since": 2, "mentions_only": true},
@@ -158,12 +211,15 @@ func TestHelperCodexAppServer(t *testing.T) {
 					}
 					fallthrough
 				case "tc_4":
+					if id == "tc_4" {
+						confirm("c4", "read_board")
+					}
 					send(obj{"method": "turn/completed", "params": obj{
 						"threadId": threadID, "turn": obj{"id": activeTurn, "status": "completed"},
 					}})
 				case "tc_steer":
 					if sawSteer {
-						confirm("c_steer")
+						confirm("c_steer", "post_message")
 						send(obj{"method": "turn/completed", "params": obj{
 							"threadId": threadID, "turn": obj{"id": activeTurn, "status": "completed"},
 						}})
