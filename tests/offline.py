@@ -719,6 +719,20 @@ def capture(name):
     (root / f"{name}.txt").write_text(p)
     return p
 
+def wait_for_idle_roster():
+    # codex_done fires before the final native swarm_wait. The tmux view
+    # can lag even after agy has persisted the worker's wake mode.
+    if "Roster ·" not in tm("capture-pane", "-p"):
+        tm("send-keys", "M-s")
+    deadline = time.monotonic() + 12
+    while True:
+        pane = capture("done")
+        if "Roster · 3 members, 3 waiting" in pane and parked("codex"):
+            return pane
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Expected 3/3 native waiting and Codex parked:\n{pane}")
+        time.sleep(0.2)
+
 def assert_codex_transcript_idle():
     members_path = next(home.rglob("members.json"))
     cid = json.loads(members_path.read_text())["members"]["codex"]["conversation_id"]
@@ -794,11 +808,7 @@ try:
         assert codex_done.wait(25), f"bare mode round 2 did not finish:\n{capture('fail_bare_r2')}"
         assert any(e["tag"] == "codex_models_discovered" for e in events), "model/list not injected"
         assert any(e["tag"] == "dynamic_model_switch_verified" for e in events), "mid-session model switch did not apply"
-        time.sleep(1.5)
-        tm("send-keys", "M-s")
-        time.sleep(1.0)
-        p_done = capture("done")
-        assert "Roster · 3 members, 3 waiting" in p_done, f"Expected 3/3 native waiting:\n{p_done}"
+        p_done = wait_for_idle_roster()
         assert "gpt-6.2-sol (low)" in p_done and "○ waiting" in p_done, f"Expected switched model in Roster:\n{p_done}"
         assert_codex_transcript_idle()
         note("bare_dynamic_switch_roster_ok")
@@ -851,13 +861,7 @@ try:
             assert retry_sent.is_set() and board.read_text().count(f"PING {ping_num}") == 1
             replies = [json.loads(line) for line in board.read_text().splitlines()]
             assert sum(m["agent"] == "gemini" and m["text"] == f"@codex PONG {ping_num + 7}" for m in replies) == 1
-        time.sleep(2.0)
-        p_done = capture("done")
-        if "Roster ·" not in p_done:
-            tm("send-keys", "M-s")
-            time.sleep(0.9)
-            p_done = capture("done")
-        assert "Roster · 3 members, 3 waiting" in p_done, f"Expected 3/3 native waiting:\n{p_done}"
+        p_done = wait_for_idle_roster()
         assert "gpt-5.4" in p_done and "○ waiting" in p_done, f"Expected codex gpt-5.4 ○ waiting:\n{p_done}"
         assert "unknown (external)" not in p_done, f"Unexpected unknown (external):\n{p_done}"
         if opt.mode == "resume":
