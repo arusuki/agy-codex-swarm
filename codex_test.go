@@ -16,7 +16,9 @@ import (
 func (c *codexClient) execDynamicTool(ctx context.Context, p obj) (obj, error) {
 	var result obj
 	err := ctx.Err()
-	c.dispatchTool(ctx, p, func(v obj, e error) error {
+	req := newToolRequest(ctx, p)
+	defer req.cancel()
+	c.dispatchTool(req, func(v obj, e error) error {
 		result, err = v, e
 		return nil
 	})

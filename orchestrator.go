@@ -36,6 +36,7 @@ type codexSlot struct {
 	postPending       bool
 	postAfter         int64
 	undelivered       bool
+	resumeAfterRelay  bool
 	waitIDs           map[string]int
 	waitPending       int
 	parkedThisInv     bool
@@ -69,6 +70,33 @@ func (slot *codexSlot) enterParkingLocked() {
 	slot.parkRetries = 0
 	slot.parkTextOnly = false
 	slot.resetInvFlagsLocked()
+}
+
+// A direct tool can be cancelled after its wait released the native hook.
+// Pick up subsequent posts before parking, deduplicating a steer or starting
+// another turn. A wake spent relaying those posts still owes Codex its mention.
+func (slot *codexSlot) collectLatePostsLocked() {
+	c := slot.client
+	// Stop can reset the slot to idle before the cancelled hook unwinds.
+	// Its RunOrResumeTurn still owns the outbox until it releases runMu.
+	if slot.phase == phaseWorking || !c.runMu.TryLock() {
+		return
+	}
+	defer c.runMu.Unlock()
+	if slot.phase == phaseParking && slot.resumeAfterRelay {
+		slot.phase = phaseIdle
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slot.phase == phaseIdle {
+		slot.resumeAfterRelay = len(c.outbox) > 0
+	}
+	if len(c.outbox) > 0 {
+		slot.outbox = append(slot.outbox, c.outbox...)
+		c.outbox = nil
+		slot.coveredSeq = max(slot.coveredSeq, c.cursor)
+		slot.phase = phaseRelaying
+	}
 }
 
 func (slot *codexSlot) rosterLabelLocked() string {
@@ -874,6 +902,8 @@ func (o *Orchestrator) handleCodexPreInvocation(ctx context.Context, role string
 	}
 	slot := o.getOrCreateCodexSlot(role)
 	slot.mu.Lock()
+	slot.collectLatePostsLocked()
+
 	phase := slot.phase
 
 	if phase == phaseParking {

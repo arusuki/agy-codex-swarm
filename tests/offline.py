@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -22,7 +23,7 @@ parser.add_argument("agy", type=Path)
 parser.add_argument(
     "--mode",
     choices=["bare", "normal", "repeat", "resume", "steer", "builtin", "kill", "tokens", "limit",
-             "nested", "restart", "group-kill"],
+             "nested", "restart", "group-kill", "code-cancel", "code-finish"],
     default="normal",
 )
 parser.add_argument("--conflict", action="store_true", help="Pre-populate project/.agents to verify zero mutation")
@@ -85,7 +86,10 @@ codex_done = threading.Event()
 kill_triggered = threading.Event()
 retry_sent = threading.Event()
 restarted = threading.Event()
-print_mode = opt.mode in ("nested", "group-kill", "restart")
+code_mode = opt.mode in ("code-cancel", "code-finish")
+print_mode = code_mode or opt.mode in ("nested", "group-kill", "restart")
+reports = ([f"report {i}" for i in range(6)] if opt.mode == "code-cancel"
+           else ["@coordinator [done] ".ljust(3678, "x")])
 switch_model = "gpt-6.2-sol" if opt.default_effort else "gpt-6.2-sol:low"
 
 def wait_until(predicate, message, timeout=12):
@@ -130,11 +134,14 @@ def sse_codex_done(i, tokens=45):
     return ("event: response.completed\ndata: " + json.dumps({"type": "response.completed", "response": e}) + "\n\n").encode()
 
 def sse_codex_tool(i, op, arguments, tokens=45):
+    custom = op == "exec"
+    field = "input" if custom else "arguments"
+    delta = "custom_tool_call_input" if custom else "function_call_arguments"
     item = {
-        "type": "function_call",
+        "type": "custom_tool_call" if custom else "function_call",
         "id": f"fc_{i}",
         "name": op,
-        "arguments": json.dumps(arguments),
+        field: arguments if custom else json.dumps(arguments),
         "call_id": f"call_{i}",
         "status": "completed",
     }
@@ -148,8 +155,8 @@ def sse_codex_tool(i, op, arguments, tokens=45):
     }
     seq = [
         {"type": "response.created", "response": dict(resp, status="in_progress", output=[])},
-        {"type": "response.output_item.added", "output_index": 0, "item": dict(item, status="in_progress", arguments="")},
-        {"type": "response.function_call_arguments.delta", "item_id": item["id"], "output_index": 0, "delta": item["arguments"]},
+        {"type": "response.output_item.added", "output_index": 0, "item": dict(item, status="in_progress", **{field: ""})},
+        {"type": f"response.{delta}.delta", "item_id": item["id"], "output_index": 0, "delta": item[field]},
         {"type": "response.output_item.done", "output_index": 0, "item": item},
         {"type": "response.completed", "response": resp},
     ]
@@ -157,6 +164,45 @@ def sse_codex_tool(i, op, arguments, tokens=45):
         f"event: {x['type']}\ndata: {json.dumps(dict(x, sequence_number=j))}\n\n"
         for j, x in enumerate(seq)
     ).encode()
+
+def code_mode_response(i, inputs):
+    # Keep the cell live even if the bridge answers before exec yields.
+    # The model continues posting and either terminates the cell explicitly
+    # or leaves Codex to cancel it when the turn completes.
+    latest = json.dumps(inputs[-1])
+    read = "text(await tools.read_board({since:0}))"
+    wait = "text(await tools.swarm_wait({since:1, mentions_only:true}))"
+    if i == 0:
+        return sse_codex_tool(i, "exec", read)
+    if i == 1:
+        ms = 5 if opt.mode == "code-cancel" else 1
+        code = f'// @exec: {{"yield_time_ms":{ms}}}\n{wait}\nawait new Promise(r => setTimeout(r, 60000))'
+        return sse_codex_tool(i, "exec", code)
+    if i == 2:
+        assert "Script running with cell ID" in latest, latest
+        return sse_codex_tool(i, "exec", "text(await tools.post_message({text:" + json.dumps(reports[0]) + "}))")
+    if i == 3:
+        assert "queued" in latest, latest
+    if opt.mode == "code-cancel":
+        if i == 3:
+            cell = re.search(r"Script running with cell ID (\d+)", json.dumps(inputs))
+            assert cell
+            return sse_codex_tool(i, "wait", {"cell_id": cell[1], "terminate": True})
+        if i == 4:
+            return sse_codex_tool(i, "exec", wait)
+        if i == 5:
+            assert "finish_turn" in latest, latest
+            return sse_codex_tool(i, "exec", "for (const text of " + json.dumps(reports[1:]) +
+                                  ") await tools.post_message({text})")
+    end = 6 if opt.mode == "code-cancel" else 3
+    if i == end:
+        return sse_codex_done(i)
+    if i == end + 1:
+        assert "New swarm message" in latest, latest
+        return sse_codex_tool(i, "exec", read)
+    assert i == end + 2 and "AFTER_REPORT" in latest, latest
+    codex_done.set()
+    return sse_codex_done(i)
 
 def handle_codex_responses(d):
     global codex_gen
@@ -167,6 +213,9 @@ def handle_codex_responses(d):
     last = json.dumps(outputs[-1:])
     all_inp = json.dumps(d.get("input", []))
     note("codex_llm", gen=i, outputs=len(outputs), model=d.get("model"), effort=(d.get("reasoning") or {}).get("effort"))
+
+    if code_mode:
+        return code_mode_response(i, d["input"])
 
     if opt.mode == "bare":
         if i == 0:
@@ -336,6 +385,16 @@ def handle_gemini_req(body: bytes):
             step = coord_step
             coord_step += 1
         note("coord_llm", step=step)
+        if code_mode:
+            if step == 0:
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "brief": task_marker}}}
+            if step == 1:
+                wait_until(lambda: parked("codex"), "Codex never parked after reporting")
+                assert codex_posts() == reports, "reports must arrive before the next mention"
+                return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "gemini", "brief": "Ping Codex"}}}
+            assert codex_done.wait(12), "next mention did not run a new Codex turn"
+            wait_until(lambda: parked("codex"), "Codex did not park again")
+            return {"text": "Done."}
         if opt.mode == "restart":
             if step == 0:
                 return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex", "model": "gpt-6.3-astra:high", "brief": task_marker}}}
@@ -402,6 +461,10 @@ def handle_gemini_req(body: bytes):
         gstep = gemini_step
         gemini_step += 1
     note("gemini_llm", step=gstep)
+    if code_mode:
+        if gstep == 0:
+            return {"functionCall": {"name": "post_message", "args": {"text": "@codex AFTER_REPORT"}}}
+        return {"text": "Done."}
     if opt.mode == "nested":
         if gstep == 0:
             return {"functionCall": {"name": "swarm", "args": {"action": "add", "name": "codex-helper", "model": "gpt-5.4:high", "brief": task_marker}}}
@@ -452,6 +515,10 @@ def handle_gemini_req(body: bytes):
         if gstep == 6:
             return {"functionCall": {"name": "swarm_wait", "args": {"since": 6, "mentions_only": True}}}
     return {"text": "Gemini finished."}
+
+def codex_posts():
+    board = next((cli / "brain").glob("*/.system_generated/swarm/board.jsonl"))
+    return [m["text"] for m in map(json.loads, board.read_text().splitlines()) if m["agent"] == "codex"]
 
 class StubServer(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -522,6 +589,9 @@ wire_api = "responses"
 requires_openai_auth = false
 supports_websockets = false
 ''')
+if code_mode:
+    with (cxhome / "config.toml").open("a") as f:
+        f.write("\n[features]\ncode_mode = true\ncode_mode_only = true\n")
 
 trace = root / "trace.jsonl"
 monitor = root / "monitor.json"
@@ -605,7 +675,9 @@ if print_mode:
             restarted.set()
             run_print("--conversation", roster()["coordinator"]["conversation_id"])
             assert len(list(cxhome.rglob("rollout-*.jsonl"))) == 1, "a new thread was started"
-        if opt.mode == "group-kill":
+        if code_mode:
+            assert codex_done.is_set() and codex_posts() == reports
+        elif opt.mode == "group-kill":
             assert kill_triggered.is_set()
         else:
             board = next((cli / "brain").glob("*/.system_generated/swarm/board.jsonl"))

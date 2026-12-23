@@ -76,7 +76,9 @@ agy
 - 安装模式要求明确的中继配置。旧版通过省略 `relay_model` 表示继承的安装需要重新运行 `install --relay-model inherit`。配置缺失、损坏或桥接不可用时，新的 Codex 添加和切换请求会被拒绝。只有明确的模型错误才触发候选切换。候选按模型 ID 筛选，未查询实时价格。
 - Codex 的 `post_message` 先返回 `queued`。回合结束或等待时才通过原生发帖获取真实序号和唤醒。连续三次未确认的帖子保留在本局内存，Roster 标为 `[unsent]`。请在退出前重新点名该成员以重试。进程退出后无法恢复未发送队列。
 - `read_board` 的 `head` 是最新已提交序号。分页使用 `next_since` 和 `has_more`。桥接层在响应成功写入 Codex 且请求仍有效时确认已读。按序号读取的消息也会参与点名去重，已读位置只推进到连续读完的最后一条。
-- 同一成员一次只允许一个待恢复的 `swarm_wait`。取消正在执行的回合后，桥接层会等待 Codex 确认该回合结束，再复用同一进程。若 10 秒内无法确认，会停止该成员，避免旧回合影响后续任务。
+- 等待回复时，建议发帖后直接结束回合。下次点名会在同一线程开启新回合。Codex CLI 0.179.0 的 Code Mode 嵌套调用使用 `exec-` 开头的调用 ID，桥接层对这类 `swarm_wait` 在没有未读点名时返回 `next=finish_turn`。请结束回合，让中继先发出本轮全部消息再停泊。已有未读点名时仍返回 `next=read_board`。
+- 直接调用 `swarm_wait` 可在同一回合内等待和恢复。每个成员同时只允许一个待恢复的请求。取消工具只撤销对应等待，回合结束会清理该回合的请求。如果中继停泊后仍有消息入队，下次原生调用会先补发，再处理唤醒它的点名。
+- 取消正在执行的回合后，桥接层会等待 Codex 确认该回合结束，再复用同一进程。若 10 秒内无法确认，会停止该成员，避免旧回合影响后续任务。
 - 只有 agy 写入 `board.jsonl`。桥接层仅更新 `members.json` 的 `model` 和 `last_read_seq`。桥接进程争用目录锁时，按成员名和会话 ID 合并最新标签与最高已读序号，在后台重试。本进程的未读判断立即生效。守护进程退出时若仍未取得锁，重启后会从通过校验的线程绑定中恢复模型和已读进度。
 - 写入前会重新检查成员身份和原始文件内容。外部写入者未必使用同一把目录锁，检查和替换之间仍有很短的竞争窗口。
 
@@ -104,7 +106,7 @@ agy
 
 端到端用例还需要 Python 3 和 tmux。脚本使用临时 HOME、真实 CLI 和本机回环模型桩。工作区用例会在临时 Git 仓库运行 Codex 沙箱命令，需要系统允许启动该沙箱。
 
-GitHub Actions 在 macOS 与 Linux 的 amd64、arm64 原生运行器上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 22 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。通过验收的二进制会打包为工作流构件。Linux 版本使用 `CGO_ENABLED=0` 静态链接。要为已有版本补构建 Linux 包，可在 Linux 工作流中手动指定 `source_tag`，例如 `v0.3.0`。
+GitHub Actions 在 macOS 与 Linux 的 amd64、arm64 原生运行器上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 24 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。通过验收的二进制会打包为工作流构件。Linux 版本使用 `CGO_ENABLED=0` 静态链接。要为已有版本补构建 Linux 包，可在 Linux 工作流中手动指定 `source_tag`，例如 `v0.3.0`。
 
 ```sh
 go vet ./...
@@ -114,3 +116,5 @@ bash tests/e2e.sh bin/agy-codex-swarm
 ```
 
 单独复现一个场景时可使用 `python3 -B tests/offline.py bin/agy-codex-swarm "$(command -v agy)" --mode restart`。`resume` 在同一会话内继续下一回合，`restart` 退出并重新启动 agy，`nested` 由 Gemini 首次添加 Codex 助手。其余参数组合见 [tests/e2e.sh](tests/e2e.sh)。
+
+`code-cancel` 和 `code-finish` 分别模拟显式取消后台 cell 和结束回合时自动取消。两项测试都在下一次点名前检查原生看板中的消息内容与顺序，再验证新回合读到了点名并重新停泊。

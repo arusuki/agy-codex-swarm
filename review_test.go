@@ -122,13 +122,13 @@ func TestReviewSecondWait(t *testing.T) {
 	store := setupTestBoard(t)
 	c := newCodexClient(t.Context(), "codex", modelSpec{}, options{}, store, nil, nil)
 	defer c.Stop("test")
-	c.threadID = "thr"
+	c.threadID, c.turnID = "thr", "turn"
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 2)
 	for range 2 {
 		go func() {
-			_, err := c.execDynamicTool(ctx, obj{"threadId": "thr", "tool": "swarm_wait", "arguments": obj{"since": 1}})
+			_, err := c.execDynamicTool(ctx, obj{"threadId": "thr", "turnId": "turn", "tool": "swarm_wait", "arguments": obj{"since": 1}})
 			done <- err
 		}()
 		select {
@@ -143,8 +143,8 @@ func TestReviewSecondWait(t *testing.T) {
 		}
 	}
 	c.mu.Lock()
-	ch := c.waitResume
-	c.waitResume = nil
+	ch := c.wait.resume
+	c.wait = nil
 	c.mu.Unlock()
 	ch <- 2
 	for range 2 {

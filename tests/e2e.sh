@@ -11,7 +11,7 @@ run_swarm_case() {
   python3 -B tests/offline.py "$bundle" "$agy_bin" --mode "$@"
 }
 
-for mode in bare normal repeat steer kill resume tokens limit restart group-kill; do
+for mode in bare normal repeat steer kill resume tokens limit restart group-kill code-cancel code-finish; do
   run_swarm_case "$mode"
 done
 run_swarm_case bare --switch-wait
