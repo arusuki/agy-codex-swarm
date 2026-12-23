@@ -109,7 +109,7 @@ agy
 
 端到端用例还需要 Python 3 和 tmux。脚本使用临时 HOME、真实 CLI 和本机回环模型桩。工作区用例会在临时 Git 仓库运行 Codex 沙箱命令，需要系统允许启动该沙箱。
 
-GitHub Actions 在 macOS 与 Linux 的 amd64、arm64 原生运行器上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 24 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。通过验收的二进制会打包为工作流构件。Linux 版本使用 `CGO_ENABLED=0` 静态链接。要为已有版本补构建 Linux 包，可在 Linux 工作流中手动指定 `source_tag`，例如 `v0.3.0`。
+GitHub Actions 在 Intel macOS、Linux amd64 和 Linux arm64 原生运行器上分别运行格式检查、`go vet`、带竞态检测的 Go 测试（含两项原生契约测试）和全部 24 个端到端场景。CI 使用 agy 1.5.18 与 Codex CLI 0.179.0。macOS arm64 版本由 Intel macOS 运行器交叉编译，只做构建和架构检查，不在 Apple Silicon 上运行测试。Linux 版本使用 `CGO_ENABLED=0` 静态链接。要为已有版本补构建 Linux 包，可在 Linux 工作流中手动指定 `source_tag`，例如 `v0.3.0`。
 
 ```sh
 go vet ./...
